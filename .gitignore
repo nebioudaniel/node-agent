@@ -3,5 +3,7 @@
 bin/
 /cmd/agent/agent
 /cmd/coordinator/coordinator
-/docs
+/docs/*
+!/docs/offline/
+!/docs/with-tasks-explained/
 .DS_Store
