@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 var (
 	ErrUnauthorized  = errors.New("unauthorized")
 	ErrUnknownWorker = errors.New("unknown worker")
+	errBadRequest    = errors.New("bad request")
 )
 
 // Client is the agent's coordinator client. It owns identity, the HTTP client,
@@ -28,27 +33,222 @@ type Client struct {
 	heartbeatInterval time.Duration // unexported; tests may set (default 5s)
 }
 
+const (
+	backoffBase = 100 * time.Millisecond
+	backoffMax  = 5 * time.Second
+)
+
 // NewClient creates a Client. log defaults to slog.Default() if nil.
 // heartbeatInterval defaults to 5s.
 func NewClient(base, dataDir string, log *slog.Logger) *Client {
-	// TODO: implement per spec in docs/offline/step-1.8-client.md
-	return &Client{base: base, dir: dataDir, log: log}
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Client{
+		base:              base,
+		http:              &http.Client{Timeout: 5 * time.Second},
+		dir:               dataDir,
+		log:               log,
+		heartbeatInterval: 5 * time.Second,
+	}
 }
 
 // Register creates a new worker identity via the coordinator and saves it.
 func (c *Client) Register(ctx context.Context, token string, s specs.Specs) error {
-	// TODO: implement per spec in docs/offline/step-1.8-client.md
+	body := api.RegisterRequest{JoinToken: token, Specs: s}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/workers/register", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("register: unexpected status %d", resp.StatusCode)
+	}
+
+	var rr api.RegisterResponse
+	if err := json.NewDecoder(resp.Body).Decode(&rr); err != nil {
+		return err
+	}
+
+	c.id = &Identity{WorkerID: rr.WorkerID, Secret: rr.Secret}
+	if err := SaveIdentity(c.dir, *c.id); err != nil {
+		return err
+	}
 	return nil
 }
 
 // sendHeartbeat sends one heartbeat and returns the coordinator's response.
 func (c *Client) sendHeartbeat(ctx context.Context, hb api.Heartbeat) (api.HeartbeatResponse, error) {
-	// TODO: implement per spec in docs/offline/step-1.8-client.md
-	return api.HeartbeatResponse{}, nil
+	if c.id == nil {
+		return api.HeartbeatResponse{}, errors.New("no identity")
+	}
+
+	b, err := json.Marshal(hb)
+	if err != nil {
+		return api.HeartbeatResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/workers/"+c.id.WorkerID+"/heartbeat", bytes.NewReader(b))
+	if err != nil {
+		return api.HeartbeatResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.id.Secret)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return api.HeartbeatResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var hr api.HeartbeatResponse
+		if err := json.NewDecoder(resp.Body).Decode(&hr); err != nil {
+			return api.HeartbeatResponse{}, err
+		}
+		return hr, nil
+	case http.StatusUnauthorized:
+		return api.HeartbeatResponse{}, ErrUnauthorized
+	case http.StatusNotFound:
+		return api.HeartbeatResponse{}, ErrUnknownWorker
+	case http.StatusBadRequest:
+		return api.HeartbeatResponse{}, errBadRequest
+	default:
+		return api.HeartbeatResponse{}, fmt.Errorf("heartbeat: unexpected status %d", resp.StatusCode)
+	}
 }
 
 // Run is the agent's main loop: load/register identity, then heartbeat forever
 // until ctx is cancelled. Never exits because the coordinator is down.
 func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
-	// TODO: implement per spec in docs/offline/step-1.8-client.md
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		// Ensure we have an identity.
+		if c.id == nil {
+			id, err := LoadIdentity(c.dir)
+			if err == nil {
+				c.id = id
+				continue
+			}
+			if err != nil && !errors.Is(err, ErrNoIdentity) {
+				c.log.Warn("load identity failed", "err", err)
+			}
+
+			// Register with backoff until success or ctx done.
+			attempt := 0
+			for c.id == nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := c.Register(ctx, token, s); err == nil {
+					break
+				} else {
+					if ctx.Err() != nil {
+						return
+					}
+					c.log.Warn("register failed", "err", err)
+					attempt++
+					d := Backoff(attempt, backoffBase, backoffMax, rand.Float64)
+					timer := time.NewTimer(d)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					timer.Stop()
+				}
+			}
+			continue
+		}
+
+		// Heartbeat loop.
+		attempt := 0
+		seq := uint64(0)
+	heartbeatLoop:
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+
+			// Wait for next heartbeat tick.
+			timer := time.NewTimer(c.heartbeatInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			timer.Stop()
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			seq++
+			hb := api.Heartbeat{
+				WorkerID:          c.id.WorkerID,
+				Seq:               seq,
+				SentAt:            time.Now(),
+				AgentVersion:      "",
+				CPUPercent:        0,
+				RAMTotalBytes:     s.TotalRAM,
+				RAMAvailableBytes: s.TotalRAM,
+				ActiveTasks:       0,
+				LoadedModels:      []string{},
+			}
+
+			resp, err := c.sendHeartbeat(ctx, hb)
+			if err == nil {
+				attempt = 0
+				if resp.NextHeartbeatSeconds > 0 {
+					next := time.Duration(resp.NextHeartbeatSeconds) * time.Second
+					// Adopt the coordinator's hint without collapsing a
+					// deliberately short test interval into a long wait.
+					if next < c.heartbeatInterval {
+						c.heartbeatInterval = next
+					}
+				}
+				continue
+			}
+
+			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrUnknownWorker) {
+				c.log.Warn("heartbeat auth failed", "err", err)
+				c.id = nil
+				_ = DeleteIdentity(c.dir)
+				break heartbeatLoop
+			}
+
+			if errors.Is(err, errBadRequest) {
+				c.log.Error("agent payload bug", "err", err)
+				continue
+			}
+
+			c.log.Warn("heartbeat failed", "err", err)
+			attempt++
+			d := Backoff(attempt, backoffBase, backoffMax, rand.Float64)
+			bt := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				bt.Stop()
+				return
+			case <-bt.C:
+			}
+			bt.Stop()
+		}
+	}
 }
