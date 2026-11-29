@@ -13,6 +13,7 @@ This directory contains educational explanations for each implementation task in
 | `task-005` | Backoff with Jitter | Step 1.7 | [task-005-backoff.md](./task-005-backoff.md) |
 | `task-006` | Identity (load/save/delete) | Step 1.6 | [task-006-identity.md](./task-006-identity.md) |
 | `task-007` | Agent client and heartbeat loop | Step 1.8 | [task-007-agent-client.md](./task-007-agent-client.md) |
+| `task-008` | Wire agent to coordinator | Step 1.9 | [task-008-agent-wiring.md](./task-008-agent-wiring.md) |
 
 ## Conventions
 
