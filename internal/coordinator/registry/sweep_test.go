@@ -96,8 +96,8 @@ func TestSweepOfflineToOnlineAfterNewHeartbeat(t *testing.T) {
 	reg.RecordHeartbeat("wrk-1", hb("wrk-1"))
 
 	// Establish online baseline, then drive offline.
-	reg.Sweep()                       // pending->online
-	clock.Advance(50 * time.Second)   // -> offline
+	reg.Sweep()                     // pending->online
+	clock.Advance(50 * time.Second) // -> offline
 	if got := reg.Sweep(); len(got) != 1 || got[0].To != "offline" {
 		t.Fatalf("driving offline: sweep = %+v, want ->offline", got)
 	}
