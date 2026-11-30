@@ -21,10 +21,18 @@ func main() {
 	flag.Parse()
 
 	reg := registry.New(nil)
+	tokens := coordinator.NewTokenStore(nil)
+
+	// TC_ADMIN_KEY protects POST /v1/join-tokens. If it is unset or empty the
+	// endpoint refuses every request; an empty key is never "no auth".
+	adminKey := os.Getenv("TC_ADMIN_KEY")
+	if adminKey == "" {
+		slog.Warn("TC_ADMIN_KEY is empty; join-token creation is disabled")
+	}
 
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: coordinator.NewHandler(reg),
+		Handler: coordinator.NewHandler(reg, tokens, adminKey),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

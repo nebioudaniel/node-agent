@@ -24,7 +24,7 @@ func TestSweepOnlineStaleOfflineTwoTransitions(t *testing.T) {
 	clock := newFakeClock(start)
 	reg := New(clock.Now)
 
-	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
+	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
 	reg.RecordHeartbeat("wrk-1", hb("wrk-1")) // LastSeen = start
 
 	// Baseline sweep at t0: pending -> online (clear it so we can count the rest).
@@ -75,7 +75,7 @@ func TestSweepPendingToOnlineOnFirstHeartbeat(t *testing.T) {
 	clock := newFakeClock(time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC))
 	reg := New(clock.Now)
 
-	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
+	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
 
 	// First heartbeat -> online. Transition from pending.
 	reg.RecordHeartbeat("wrk-1", hb("wrk-1"))
@@ -92,7 +92,7 @@ func TestSweepOfflineToOnlineAfterNewHeartbeat(t *testing.T) {
 	clock := newFakeClock(start)
 	reg := New(clock.Now)
 
-	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
+	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
 	reg.RecordHeartbeat("wrk-1", hb("wrk-1"))
 
 	// Establish online baseline, then drive offline.
@@ -115,8 +115,8 @@ func TestSweepTwoWorkersSortedByID(t *testing.T) {
 	clock := newFakeClock(time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC))
 	reg := New(clock.Now)
 
-	reg.Register("wrk-b", "host-b", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
-	reg.Register("wrk-a", "host-a", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
+	reg.Register("wrk-b", "host-b", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
+	reg.Register("wrk-a", "host-a", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
 	reg.RecordHeartbeat("wrk-b", hb("wrk-b"))
 	reg.RecordHeartbeat("wrk-a", hb("wrk-a"))
 
@@ -168,7 +168,7 @@ func TestSweepRunSweeper(t *testing.T) {
 	clock := newFakeClock(time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC))
 	reg := New(clock.Now)
 
-	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, [32]byte{})
+	reg.Register("wrk-1", "host", "darwin", "amd64", "", 0, 8_000_000_000, nil, [32]byte{})
 	reg.RecordHeartbeat("wrk-1", hb("wrk-1"))
 
 	logBuf := &syncBuffer{}

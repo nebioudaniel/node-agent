@@ -153,7 +153,14 @@ func (r *Registry) List() []*View {
 // the SHA-256 hash of the secret; the plain secret is returned once by the
 // handler and never persisted. Status is computed on read via StatusFor.
 // Caller must not hold the lock; Register acquires it internally.
-func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, secretHash [32]byte) {
+func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, labels map[string]string, secretHash [32]byte) {
+	// Copy labels before taking the lock so the caller cannot mutate stored
+	// state through the map it passed in.
+	storedLabels := make(map[string]string, len(labels))
+	for k, v := range labels {
+		storedLabels[k] = v
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -165,6 +172,7 @@ func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuC
 		CPUModel:      cpuModel,
 		CPUCores:      cpuCores,
 		RAMTotalBytes: ramTotalBytes,
+		Labels:        storedLabels,
 		SecretHash:    secretHash,
 		LastSeen:      time.Time{}, // zero: no heartbeat yet -> "pending"
 		Status:        "pending",
