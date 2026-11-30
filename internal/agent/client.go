@@ -53,6 +53,15 @@ func NewClient(base, dataDir string, log *slog.Logger) *Client {
 	}
 }
 
+// SetHeartbeatInterval overrides the delay between heartbeats. It is intended
+// for tests that need fast heartbeats and must be called before Run. Values
+// less than or equal to zero are ignored.
+func (c *Client) SetHeartbeatInterval(d time.Duration) {
+	if d > 0 {
+		c.heartbeatInterval = d
+	}
+}
+
 // Register creates a new worker identity via the coordinator and saves it.
 func (c *Client) Register(ctx context.Context, token string, s specs.Specs) error {
 	body := api.RegisterRequest{JoinToken: token, Specs: s}
