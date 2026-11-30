@@ -1,15 +1,23 @@
 package registry
 
 import (
+	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"sort"
 	"sync"
 	"time"
 
-	"crypto/subtle"
 	"node-agent/internal/api"
 )
+
+// Persister is the subset of durable storage the registry needs. The store
+// package satisfies it; the registry never imports pgx or SQL.
+type Persister interface {
+	SaveWorker(ctx context.Context, worker Worker) error
+	TouchLastSeen(ctx context.Context, seen map[string]time.Time) error
+}
 
 // ErrUnknownWorker is returned when a worker id is not in the registry.
 // Callers (e.g. the HTTP handler) decide what status code to map it to.
@@ -58,12 +66,20 @@ type Registry struct {
 	now     func() time.Time
 	// reported maps worker id -> last status reported by Sweep.
 	reported map[string]string
+	// persist is optional durable storage. nil means in-memory only.
+	persist Persister
+	// dirty maps worker id -> LastSeen waiting to be flushed in one batch.
+	dirty map[string]time.Time
 }
 
-// New creates a Registry. now is the clock used to stamp LastSeen and to
-// compute status. If now is nil, time.Now is used. In production pass nil
-// (or time.Now); in tests pass a fake clock for deterministic timing.
+// New creates an in-memory Registry. now is the clock used to stamp LastSeen
+// and to compute status. If now is nil, time.Now is used.
 func New(now func() time.Time) *Registry {
+	return NewWithStore(now, nil)
+}
+
+// NewWithStore creates a Registry backed by p. A nil p keeps it in-memory.
+func NewWithStore(now func() time.Time, p Persister) *Registry {
 	if now == nil {
 		now = time.Now
 	}
@@ -71,6 +87,8 @@ func New(now func() time.Time) *Registry {
 		workers:  make(map[string]*Worker),
 		now:      now,
 		reported: make(map[string]string),
+		persist:  p,
+		dirty:    make(map[string]time.Time),
 	}
 }
 
@@ -80,13 +98,33 @@ func HashSecret(secret string) [32]byte {
 	return sha256.Sum256([]byte(secret))
 }
 
+// Add restores a worker loaded from durable storage. LastSeen is kept as-is,
+// so a restarted coordinator does not pretend the worker is online until a
+// fresh heartbeat arrives. The worker's maps and slices are copied.
+func (r *Registry) Add(w Worker) {
+	w.Labels = copyLabels(w.Labels)
+	w.Last.LoadedModels = append([]string(nil), w.Last.LoadedModels...)
+	if w.Last.WorkerID == "" {
+		w.Last.WorkerID = w.ID
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workers[w.ID] = &w
+	r.reported[w.ID] = "pending"
+}
+
 // RecordHeartbeat updates a worker's liveness from a validated heartbeat.
 // LastSeen is stamped with the coordinator's receive time (now()), never
 // hb.SentAt, so agent clock skew cannot affect liveness. It UPDATES the
 // existing worker in place, preserving registration fields (Hostname, OS,
 // Arch, CPUModel, Labels) and SecretHash — it does not reset the secret or
 // erase registration data. If the worker doesn't exist, it is created.
+//
+// Heartbeats only mark the worker dirty; Flush writes the batch later.
 func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
+	now := r.now()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -98,9 +136,10 @@ func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
 	}
 
 	w.RAMTotalBytes = hb.RAMTotalBytes
-	w.LastSeen = r.now()
+	w.LastSeen = now
 	w.Last = hb
-	w.Status = StatusFor(r.now(), r.now())
+	w.Status = StatusFor(now, now)
+	r.dirty[id] = now
 }
 
 // CheckSecret returns true if id exists and the sha256 of secret matches the
@@ -151,20 +190,16 @@ func (r *Registry) List() []*View {
 
 // Register creates a new worker record from registration data. It stores only
 // the SHA-256 hash of the secret; the plain secret is returned once by the
-// handler and never persisted. Status is computed on read via StatusFor.
-// Caller must not hold the lock; Register acquires it internally.
-func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, labels map[string]string, secretHash [32]byte) {
-	// Copy labels before taking the lock so the caller cannot mutate stored
-	// state through the map it passed in.
-	storedLabels := make(map[string]string, len(labels))
-	for k, v := range labels {
-		storedLabels[k] = v
-	}
+// handler and never persisted. If a store is configured, the worker is saved
+// before it becomes visible in memory. Status is computed on read via
+// StatusFor. Caller must not hold the lock.
+func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, labels map[string]string, secretHash [32]byte) error {
+	return r.RegisterContext(context.Background(), id, hostname, os, arch, cpuModel, cpuCores, ramTotalBytes, labels, secretHash)
+}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.workers[id] = &Worker{
+// RegisterContext is Register with a caller-supplied context for persistence.
+func (r *Registry) RegisterContext(ctx context.Context, id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, labels map[string]string, secretHash [32]byte) error {
+	w := &Worker{
 		ID:            id,
 		Hostname:      hostname,
 		OS:            os,
@@ -172,12 +207,23 @@ func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuC
 		CPUModel:      cpuModel,
 		CPUCores:      cpuCores,
 		RAMTotalBytes: ramTotalBytes,
-		Labels:        storedLabels,
+		Labels:        copyLabels(labels),
 		SecretHash:    secretHash,
 		LastSeen:      time.Time{}, // zero: no heartbeat yet -> "pending"
 		Status:        "pending",
 	}
+
+	if r.persist != nil {
+		if err := r.persist.SaveWorker(ctx, *w); err != nil {
+			return err
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workers[id] = w
 	r.reported[id] = "pending" // last REPORTED starts at pending
+	return nil
 }
 
 // toView builds a View from a Worker, copying maps and slices so the caller
@@ -208,4 +254,12 @@ func (r *Registry) toView(w *Worker) *View {
 		Last:          last,
 		Status:        StatusFor(w.LastSeen, r.now()),
 	}
+}
+
+func copyLabels(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

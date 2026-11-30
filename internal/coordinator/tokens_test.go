@@ -1,8 +1,11 @@
 package coordinator
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"node-agent/internal/coordinator/registry"
+	"node-agent/internal/coordinator/store"
 )
 
 // fakeClock is a race-safe clock for token tests. Tests advance it explicitly
@@ -352,5 +356,86 @@ func TestRegisterAppliesTokenLabelsToList(t *testing.T) {
 	}
 	if workers[0].Labels["pool"] != "gpu" || workers[0].Labels["zone"] != "a" {
 		t.Fatalf("labels = %#v, want pool=gpu zone=a", workers[0].Labels)
+	}
+}
+
+type fakeTokenPersister struct {
+	mu sync.Mutex
+
+	createdHash []byte
+	expires     time.Time
+	maxUses     int
+	labels      map[string]string
+
+	consumeLabels map[string]string
+	consumeErr    error
+}
+
+func (f *fakeTokenPersister) CreateToken(ctx context.Context, hash []byte, expires time.Time, maxUses int, labels map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createdHash = append([]byte(nil), hash...)
+	f.expires = expires
+	f.maxUses = maxUses
+	f.labels = copyTokenLabels(labels)
+	return nil
+}
+
+func (f *fakeTokenPersister) ConsumeToken(ctx context.Context, hash []byte) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.consumeErr != nil {
+		return nil, f.consumeErr
+	}
+	return copyTokenLabels(f.consumeLabels), nil
+}
+
+func TestTokenStoreDelegatesToPersister(t *testing.T) {
+	clock := newFakeClock()
+	fp := &fakeTokenPersister{consumeLabels: map[string]string{"pool": "gpu"}}
+	storeWithDB := NewTokenStoreWithPersister(clock.Now, fp)
+
+	plain, err := storeWithDB.CreateContext(context.Background(), time.Hour, 4, map[string]string{"zone": "a"})
+	if err != nil {
+		t.Fatalf("CreateContext: %v", err)
+	}
+	wantHash := sha256.Sum256([]byte(plain))
+	if string(fp.createdHash) != string(wantHash[:]) {
+		t.Fatal("persister did not receive the SHA-256 hash of the plain token")
+	}
+	if !fp.expires.Equal(clock.Now().Add(time.Hour)) {
+		t.Errorf("persister expiry = %v, want %v", fp.expires, clock.Now().Add(time.Hour))
+	}
+	if fp.maxUses != 4 {
+		t.Errorf("persister maxUses = %d, want 4", fp.maxUses)
+	}
+	if fp.labels["zone"] != "a" {
+		t.Errorf("persister labels = %#v, want zone=a", fp.labels)
+	}
+
+	labels, err := storeWithDB.ConsumeContext(context.Background(), plain)
+	if err != nil {
+		t.Fatalf("ConsumeContext: %v", err)
+	}
+	if labels["pool"] != "gpu" {
+		t.Errorf("labels = %#v, want pool=gpu", labels)
+	}
+	labels["pool"] = "changed"
+	if fp.consumeLabels["pool"] != "gpu" {
+		t.Error("ConsumeContext returned a map that aliases persister state")
+	}
+}
+
+func TestTokenStoreMapsPersisterErrors(t *testing.T) {
+	fp := &fakeTokenPersister{consumeErr: store.ErrTokenInvalid}
+	ts := NewTokenStoreWithPersister(newFakeClock().Now, fp)
+	if _, err := ts.ConsumeContext(context.Background(), "tok"); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("ConsumeContext error = %v, want ErrTokenInvalid", err)
+	}
+
+	dbErr := errors.New("connection reset")
+	fp.consumeErr = dbErr
+	if _, err := ts.ConsumeContext(context.Background(), "tok"); !errors.Is(err, dbErr) {
+		t.Fatalf("ConsumeContext error = %v, want database error", err)
 	}
 }

@@ -206,7 +206,7 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ttl := time.Duration(req.TTLSeconds) * time.Second
-	plain, err := s.tokens.Create(ttl, req.MaxUses, req.Labels)
+	plain, err := s.tokens.CreateContext(r.Context(), ttl, req.MaxUses, req.Labels)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid join token request: %v", err), http.StatusBadRequest)
 		return
@@ -251,9 +251,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	// A join token is single-use-enforced or multi-use. An unknown, expired,
 	// or exhausted token all map to 401 so the caller learns nothing extra.
-	labels, err := s.tokens.Consume(req.JoinToken)
+	labels, err := s.tokens.ConsumeContext(r.Context(), req.JoinToken)
 	if err != nil {
-		http.Error(w, "invalid join token", http.StatusUnauthorized)
+		if errors.Is(err, ErrTokenInvalid) {
+			http.Error(w, "invalid join token", http.StatusUnauthorized)
+			return
+		}
+		s.log.Error("consume join token failed", "err", err)
+		http.Error(w, "token store unavailable", http.StatusInternalServerError)
 		return
 	}
 
@@ -261,7 +266,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	secret := newSecret()
 	secretHash := registry.HashSecret(secret)
 
-	s.reg.Register(
+	if err := s.reg.RegisterContext(
+		r.Context(),
 		id,
 		req.Specs.Hostname,
 		req.Specs.OS,
@@ -271,7 +277,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		req.Specs.TotalRAM,
 		labels, // copied from the consumed join token
 		secretHash,
-	)
+	); err != nil {
+		s.log.Error("save worker failed", "err", err)
+		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		return
+	}
 
 	resp := api.RegisterResponse{
 		WorkerID:         id,
