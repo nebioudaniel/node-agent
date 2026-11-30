@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"node-agent/internal/api"
 	"node-agent/internal/coordinator/registry"
@@ -17,22 +18,30 @@ import (
 
 // Server holds the dependencies for coordinator HTTP handlers.
 type Server struct {
-	reg *registry.Registry
-	log *slog.Logger
+	reg      *registry.Registry
+	tokens   *TokenStore
+	adminKey string
+	log      *slog.Logger
 }
 
-// NewHandler builds the coordinator HTTP mux with the heartbeat, register, and list routes.
-// The registry is injected so it can be shared and tested independently.
-func NewHandler(reg *registry.Registry) http.Handler {
+// NewHandler builds the coordinator HTTP mux with the heartbeat, register,
+// list, and join-token routes. The registry and token store are injected so
+// they can be shared and tested independently. adminKey comes from the
+// TC_ADMIN_KEY environment variable; an empty key disables join-token
+// creation (the endpoint still exists and rejects every request).
+func NewHandler(reg *registry.Registry, tokens *TokenStore, adminKey string) http.Handler {
 	s := &Server{
-		reg: reg,
-		log: slog.Default(),
+		reg:      reg,
+		tokens:   tokens,
+		adminKey: adminKey,
+		log:      slog.Default(),
 	}
 	mux := http.NewServeMux()
 	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 	mux.HandleFunc("GET /v1/workers", s.handleListWorkers)
+	mux.HandleFunc("POST /v1/join-tokens", s.handleCreateJoinToken)
 	return mux
 }
 
@@ -161,6 +170,60 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type createJoinTokenRequest struct {
+	TTLSeconds int               `json:"ttl_seconds"`
+	MaxUses    int               `json:"max_uses"`
+	Labels     map[string]string `json:"labels"`
+}
+
+type createJoinTokenResponse struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// handleCreateJoinToken handles POST /v1/join-tokens. It is an admin-only
+// endpoint: the X-Admin-Key header must equal TC_ADMIN_KEY. An empty
+// configured key rejects every request, including one with an empty header.
+// The response contains the plain token exactly once; the token and key are
+// never logged.
+func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
+	if !adminKeyMatches(r.Header.Get("X-Admin-Key"), s.adminKey) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var req createJoinTokenRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, fmt.Sprintf("invalid JSON: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	plain, err := s.tokens.Create(ttl, req.MaxUses, req.Labels)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid join token request: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	resp := createJoinTokenResponse{
+		Token:     plain,
+		ExpiresAt: s.tokens.now().Add(ttl),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		s.log.Error("encode join token response failed", "err", err)
+	}
+}
+
 // handleRegister handles POST /v1/workers/register.
 // It decodes the register request, creates a worker record, stores the SHA-256
 // hash of the secret, and returns the plain secret exactly once in the response.
@@ -186,6 +249,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A join token is single-use-enforced or multi-use. An unknown, expired,
+	// or exhausted token all map to 401 so the caller learns nothing extra.
+	labels, err := s.tokens.Consume(req.JoinToken)
+	if err != nil {
+		http.Error(w, "invalid join token", http.StatusUnauthorized)
+		return
+	}
+
 	id := newWorkerID()
 	secret := newSecret()
 	secretHash := registry.HashSecret(secret)
@@ -195,9 +266,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		req.Specs.Hostname,
 		req.Specs.OS,
 		req.Specs.Arch,
-		req.Specs.CPU,      // cpuModel
-		req.Specs.Cores,    // cpuCores
+		req.Specs.CPU,   // cpuModel
+		req.Specs.Cores, // cpuCores
 		req.Specs.TotalRAM,
+		labels, // copied from the consumed join token
 		secretHash,
 	)
 

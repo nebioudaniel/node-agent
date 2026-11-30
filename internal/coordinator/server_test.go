@@ -111,7 +111,12 @@ func TestNewSecret(t *testing.T) {
 
 func TestHandleRegister(t *testing.T) {
 	reg := registry.New(nil)
-	s := &Server{reg: reg, log: slog.Default()}
+	store := NewTokenStore(nil)
+	token, err := store.Create(time.Hour, 10, nil)
+	if err != nil {
+		t.Fatalf("create join token: %v", err)
+	}
+	s := &Server{reg: reg, tokens: store, log: slog.Default()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 
@@ -133,9 +138,15 @@ func TestHandleRegister(t *testing.T) {
 		method     string
 	}{
 		{"valid",
-			`{"join_token":"dev","specs":` + string(specsJSON) + `}`,
+			`{"join_token":"` + token + `","specs":` + string(specsJSON) + `}`,
 			http.StatusCreated,
 			"wrk_",
+			http.MethodPost,
+		},
+		{"unknown token",
+			`{"join_token":"not-a-real-token","specs":` + string(specsJSON) + `}`,
+			http.StatusUnauthorized,
+			"invalid join token",
 			http.MethodPost,
 		},
 		{"invalid json", `not json`, http.StatusBadRequest, "invalid JSON", http.MethodPost},
@@ -166,7 +177,12 @@ func TestHandleRegister(t *testing.T) {
 
 func TestHandleRegisterCreatesWorkerInRegistry(t *testing.T) {
 	reg := registry.New(nil)
-	s := &Server{reg: reg, log: slog.Default()}
+	store := NewTokenStore(nil)
+	token, err := store.Create(time.Hour, 1, map[string]string{"pool": "gpu"})
+	if err != nil {
+		t.Fatalf("create join token: %v", err)
+	}
+	s := &Server{reg: reg, tokens: store, log: slog.Default()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 
@@ -181,7 +197,7 @@ func TestHandleRegisterCreatesWorkerInRegistry(t *testing.T) {
 	specsJSON, _ := json.Marshal(specs)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/workers/register",
-		strings.NewReader(`{"join_token":"dev","specs":`+string(specsJSON)+`}`))
+		strings.NewReader(`{"join_token":"`+token+`","specs":`+string(specsJSON)+`}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -225,6 +241,9 @@ func TestHandleRegisterCreatesWorkerInRegistry(t *testing.T) {
 	if v.RAMTotalBytes != 8_000_000_000 {
 		t.Errorf("view.RAMTotalBytes = %d, want 8000000000", v.RAMTotalBytes)
 	}
+	if v.Labels["pool"] != "gpu" {
+		t.Errorf("view.Labels[pool] = %q, want %q", v.Labels["pool"], "gpu")
+	}
 	if !reg.CheckSecret(resp.WorkerID, resp.Secret) {
 		t.Error("CheckSecret(id, secret) = false, want true")
 	}
@@ -235,7 +254,7 @@ func TestHandleRegisterCreatesWorkerInRegistry(t *testing.T) {
 
 func TestHandleRegisterBodyTooLarge(t *testing.T) {
 	reg := registry.New(nil)
-	s := &Server{reg: reg, log: slog.Default()}
+	s := &Server{reg: reg, tokens: NewTokenStore(nil), log: slog.Default()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 
@@ -257,7 +276,7 @@ func TestHandleRegisterBodyTooLarge(t *testing.T) {
 // instead of 413.
 func TestHandleRegisterBodyTooLargeIntegration(t *testing.T) {
 	reg := registry.New(nil)
-	s := &Server{reg: reg, log: slog.Default()}
+	s := &Server{reg: reg, tokens: NewTokenStore(nil), log: slog.Default()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 	srv := httptest.NewServer(mux)
@@ -284,7 +303,7 @@ func TestRequireWorkerStatusContract(t *testing.T) {
 	s := &Server{reg: reg, log: slog.Default()}
 
 	// Register a known worker with a known secret.
-	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, hexHash("s3cret"))
+	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
 	// Build a handler that just records it was called.
 	var called bool
@@ -353,9 +372,9 @@ func TestRequireWorkerChecks404Before401(t *testing.T) {
 
 func TestHandleHeartbeatFullFlow(t *testing.T) {
 	reg := registry.New(nil)
-	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, hexHash("s3cret"))
+	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	h := NewHandler(reg) // full mux with requireWorker + routes
+	h := NewHandler(reg, NewTokenStore(nil), "test-admin-key") // full mux with requireWorker + routes
 
 	// Valid authenticated heartbeat through the real route.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -409,7 +428,7 @@ func TestHandleHeartbeatFullFlow(t *testing.T) {
 func TestHandleListWorkersSecurity(t *testing.T) {
 	reg := registry.New(nil)
 	s := &Server{reg: reg, log: slog.Default()}
-	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, hexHash("s3cret"))
+	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/workers", s.handleListWorkers)
@@ -475,9 +494,9 @@ func TestWorkerStatusWithFakeClock(t *testing.T) {
 	}
 
 	reg := registry.New(now)
-	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, hexHash("s3cret"))
+	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	h := NewHandler(reg)
+	h := NewHandler(reg, NewTokenStore(nil), "test-admin-key")
 
 	// Send a heartbeat to stamp LastSeen at current time.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -524,11 +543,16 @@ func TestWorkerStatusWithFakeClock(t *testing.T) {
 // Pre-work (Step 1.5): cpu_model must be a STRING, not 0.
 func TestCPUModelIsString(t *testing.T) {
 	reg := registry.New(nil)
-	h := NewHandler(reg)
+	store := NewTokenStore(nil)
+	token, err := store.Create(time.Hour, 1, nil)
+	if err != nil {
+		t.Fatalf("create join token: %v", err)
+	}
+	h := NewHandler(reg, store, "test-admin-key")
 
 	// Register with real specs, CPU model "Test CPU".
 	specsJSON := `{"hostname":"test-machine","os":"darwin","arch":"amd64","cpu":"Test CPU","cores":4,"total_ram":8000000000}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/workers/register", strings.NewReader(`{"join_token":"dev","specs":`+specsJSON+`}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/workers/register", strings.NewReader(`{"join_token":"`+token+`","specs":`+specsJSON+`}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
