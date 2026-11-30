@@ -1,139 +1,140 @@
-// Package registry keeps the coordinator's in-memory list of workers.
 package registry
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"sort"
 	"sync"
 	"time"
 
+	"crypto/subtle"
 	"node-agent/internal/api"
 )
 
-// ErrUnknownWorker is returned when a worker id is not registered.
+// ErrUnknownWorker is returned when a worker id is not in the registry.
+// Callers (e.g. the HTTP handler) decide what status code to map it to.
 var ErrUnknownWorker = errors.New("unknown worker")
 
-// Worker is the stored record for one worker. It contains the secret hash, so
-// it is only ever passed IN to the registry (Add). Anything handed back out is
-// a View, which has no secret.
+// Worker is the stored record. It includes SecretHash (never the plain
+// secret) and the full last heartbeat.
 type Worker struct {
-	ID            string
-	Hostname      string
-	OS            string
-	Arch          string
-	CPUModel      string
-	CPUCores      int
-	RAMTotalBytes uint64
-	Labels        map[string]string
-	SecretHash    [32]byte
-	LastSeen      time.Time
-	Last          api.Heartbeat
-}
-
-// View is a read-only copy of a Worker for the outside world: the same fields,
-// no SecretHash, plus the computed Status. The json tags make it the shape of
-// GET /v1/workers.
-type View struct {
 	ID            string            `json:"id"`
-	Hostname      string            `json:"hostname"`
+	Hostname      string            `json:"host_name"`
 	OS            string            `json:"os"`
 	Arch          string            `json:"arch"`
-	CPUModel      string            `json:"cpu_model"`
-	CPUCores      int               `json:"cpu_cores"`
+	CPUModel      int               `json:"cpu_model"`
 	RAMTotalBytes uint64            `json:"ram_total_bytes"`
 	Labels        map[string]string `json:"labels"`
+	SecretHash    [32]byte          `json:"secret_hash"`
 	LastSeen      time.Time         `json:"last_seen"`
-	Last          api.Heartbeat     `json:"last_heartbeat"`
+	Last          api.Heartbeat     `json:"last"`
 	Status        string            `json:"status"`
 }
 
-// Registry stores workers and answers "who is alive". It never calls
-// time.Now() itself: the clock is injected so tests can control time.
-type Registry struct {
-	mu       sync.RWMutex
-	workers  map[string]*Worker
-	reported map[string]string // last status announced by Sweep (used in step 1.5)
-	now      func() time.Time
+// View is what leaves the registry: same fields as Worker, but SecretHash is
+// omitted and Status is computed on read. Callers receive a copy, not a
+// reference to live storage, so they cannot mutate internal state or read
+// the secret hash.
+type View struct {
+	ID            string            `json:"id"`
+	Hostname      string            `json:"host_name"`
+	OS            string            `json:"os"`
+	Arch          string            `json:"arch"`
+	CPUModel      int               `json:"cpu_model"`
+	RAMTotalBytes uint64            `json:"ram_total_bytes"`
+	Labels        map[string]string `json:"labels"`
+	LastSeen      time.Time         `json:"last_seen"`
+	Last          api.Heartbeat     `json:"last"`
+	Status        string            `json:"status"`
 }
 
-// New creates an empty registry. Pass time.Now in production and a fake clock
-// in tests.
+// Registry is an in-memory, concurrency-safe worker store. It knows nothing
+// about HTTP — it only stores workers and hands out read-only views.
+type Registry struct {
+	mu      sync.RWMutex
+	workers map[string]*Worker
+	now     func() time.Time
+	// reported is a placeholder for the Sweep step (Step 1.5).
+	reported map[string]string
+}
+
+// New creates a Registry. now is the clock used to stamp LastSeen and to
+// compute status. If now is nil, time.Now is used. In production pass nil
+// (or time.Now); in tests pass a fake clock for deterministic timing.
 func New(now func() time.Time) *Registry {
 	if now == nil {
 		now = time.Now
 	}
 	return &Registry{
 		workers:  make(map[string]*Worker),
-		reported: make(map[string]string),
 		now:      now,
+		reported: make(map[string]string),
 	}
 }
 
-// HashSecret returns the sha256 of a worker secret. Only the hash is stored.
+// HashSecret returns the sha256 digest of secret as a fixed-size [32]byte.
+// Only the hash is ever stored; the plain secret is never persisted.
 func HashSecret(secret string) [32]byte {
 	return sha256.Sum256([]byte(secret))
 }
 
-// Add stores a worker (replacing any worker with the same id). The maps and
-// slices inside are copied so the caller cannot change them afterwards.
-func (r *Registry) Add(w Worker) {
-	w.Labels = copyLabels(w.Labels)
-	w.Last.LoadedModels = copyStrings(w.Last.LoadedModels)
-
+// RecordHeartbeat upserts a worker from a validated heartbeat. LastSeen is
+// stamped with the coordinator's receive time (now()), never hb.SentAt, so
+// agent clock skew cannot affect liveness. Fields not present in the
+// heartbeat (Hostname, OS, Arch, CPUModel, Labels) remain zero-valued until
+// the register endpoint (Step 1.3) populates them.
+func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.workers[w.ID] = &w
+
+	w := &Worker{
+		ID:            id,
+		RAMTotalBytes: hb.RAMTotalBytes,
+		SecretHash:    [32]byte{}, // no secret yet; populated at registration
+		LastSeen:      r.now(),
+		Last:          hb,
+		Status:        StatusFor(r.now(), r.now()),
+	}
+	r.workers[id] = w
 }
 
-// CheckSecret reports whether secret is the right secret for worker id.
-// It compares sha256 hashes in constant time.
-func (r *Registry) CheckSecret(id, secret string) bool {
+// CheckSecret returns true if id exists and the sha256 of secret matches the
+// stored SecretHash, compared in constant time to avoid timing attacks.
+func (r *Registry) CheckSecret(id string, secret string) bool {
 	r.mu.RLock()
-	w, ok := r.workers[id]
-	var stored [32]byte
-	if ok {
-		stored = w.SecretHash
-	}
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
 
+	w, ok := r.workers[id]
 	if !ok {
 		return false
 	}
-	sum := sha256.Sum256([]byte(secret))
-	return subtle.ConstantTimeCompare(sum[:], stored[:]) == 1
+	got := HashSecret(secret)
+	return subtle.ConstantTimeCompare(w.SecretHash[:], got[:]) == 1
 }
 
-// RecordHeartbeat stores the heartbeat and stamps LastSeen with the
-// COORDINATOR's clock. hb.SentAt (the agent's clock) is never trusted.
-func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) error {
-	now := r.now()
-	hb.LoadedModels = copyStrings(hb.LoadedModels)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// Get returns a defensive copy of the worker as a View, or ErrUnknownWorker
+// if id is not present. Status is computed on read from LastSeen and now().
+func (r *Registry) Get(id string) (*View, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	w, ok := r.workers[id]
 	if !ok {
-		return ErrUnknownWorker
+		return nil, ErrUnknownWorker
 	}
-	w.LastSeen = now
-	w.Last = hb
-	return nil
+	return r.toView(w), nil
 }
 
-// List returns a copy of every worker, sorted by Hostname (then id).
-func (r *Registry) List() []View {
-	now := r.now()
-
+// List returns a defensive copy of all workers as Views, sorted by Hostname
+// then ID. Status is computed on read for each worker.
+func (r *Registry) List() []*View {
 	r.mu.RLock()
-	views := make([]View, 0, len(r.workers))
-	for _, w := range r.workers {
-		views = append(views, toView(w, now))
-	}
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
 
+	views := make([]*View, 0, len(r.workers))
+	for _, w := range r.workers {
+		views = append(views, r.toView(w))
+	}
 	sort.Slice(views, func(i, j int) bool {
 		if views[i].Hostname != views[j].Hostname {
 			return views[i].Hostname < views[j].Hostname
@@ -143,48 +144,28 @@ func (r *Registry) List() []View {
 	return views
 }
 
-// Get returns a copy of one worker.
-func (r *Registry) Get(id string) (View, bool) {
-	now := r.now()
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	w, ok := r.workers[id]
-	if !ok {
-		return View{}, false
+// toView builds a View from a Worker, copying maps and slices so the caller
+// cannot mutate internal state. It does not include SecretHash. Status is
+// computed from LastSeen using the injected clock. Caller must hold the
+// registry lock (RLock or Lock) when calling this.
+func (r *Registry) toView(w *Worker) *View {
+	labels := make(map[string]string, len(w.Labels))
+	for k, v := range w.Labels {
+		labels[k] = v
 	}
-	return toView(w, now), true
-}
+	loaded := make([]string, len(w.Last.LoadedModels))
+	copy(loaded, w.Last.LoadedModels)
 
-// toView copies a Worker into a View. The caller must hold at least RLock.
-func toView(w *Worker, now time.Time) View {
-	last := w.Last
-	last.LoadedModels = copyStrings(w.Last.LoadedModels)
-
-	return View{
+	return &View{
 		ID:            w.ID,
 		Hostname:      w.Hostname,
 		OS:            w.OS,
 		Arch:          w.Arch,
 		CPUModel:      w.CPUModel,
-		CPUCores:      w.CPUCores,
 		RAMTotalBytes: w.RAMTotalBytes,
-		Labels:        copyLabels(w.Labels),
+		Labels:        labels,
 		LastSeen:      w.LastSeen,
-		Last:          last,
-		Status:        StatusFor(w.LastSeen, now),
+		Last:          w.Last,
+		Status:        StatusFor(w.LastSeen, r.now()),
 	}
-}
-
-func copyLabels(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
-func copyStrings(in []string) []string {
-	return append([]string(nil), in...)
 }
