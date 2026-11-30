@@ -14,6 +14,7 @@ This directory contains educational explanations for each implementation task in
 | `task-006` | Identity (load/save/delete) | Step 1.6 | [task-006-identity.md](./task-006-identity.md) |
 | `task-007` | Agent client and heartbeat loop | Step 1.8 | [task-007-agent-client.md](./task-007-agent-client.md) |
 | `task-008` | Wire agent to coordinator | Step 1.9 | [task-008-agent-wiring.md](./task-008-agent-wiring.md) |
+| `task-009` | Join tokens and registration enforcement | Step 1.10 | [task-009-join-tokens.md](./task-009-join-tokens.md) |
 
 ## Conventions
 
