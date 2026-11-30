@@ -263,7 +263,7 @@ func TestRegister(t *testing.T) {
 	reg := New(clock.Now)
 
 	secretHash := HashSecret("test-secret")
-	reg.Register("wrk-reg-1", "host-a", "darwin", "amd64", 0, 0, 16<<30, secretHash)
+	reg.Register("wrk-reg-1", "host-a", "darwin", "amd64", "", 0, 16<<30, secretHash)
 
 	v, err := reg.Get("wrk-reg-1")
 	if err != nil {
@@ -284,8 +284,8 @@ func TestRegister(t *testing.T) {
 	if v.RAMTotalBytes != 16<<30 {
 		t.Errorf("Get().RAMTotalBytes = %d, want %d", v.RAMTotalBytes, 16<<30)
 	}
-	if v.Status != "online" {
-		t.Errorf("Get().Status = %q, want %q", v.Status, "online")
+	if v.Status != "pending" {
+		t.Errorf("Get().Status = %q, want %q", v.Status, "pending")
 	}
 	if !reg.CheckSecret("wrk-reg-1", "test-secret") {
 		t.Error("CheckSecret() = false, want true for correct secret")
@@ -294,9 +294,10 @@ func TestRegister(t *testing.T) {
 		t.Error("CheckSecret() = true, want false for wrong secret")
 	}
 
-	// LastSeen uses the injected clock.
-	if !v.LastSeen.Equal(clock.Now()) {
-		t.Errorf("LastSeen = %v, want %v", v.LastSeen, clock.Now())
+	// A freshly registered worker has no heartbeat yet -> zero LastSeen,
+	// which StatusFor reports as "pending".
+	if !v.LastSeen.IsZero() {
+		t.Errorf("LastSeen = %v, want zero time (no heartbeat yet)", v.LastSeen)
 	}
 }
 

@@ -22,7 +22,7 @@ type Worker struct {
 	Hostname      string            `json:"hostname"`
 	OS            string            `json:"os"`
 	Arch          string            `json:"arch"`
-	CPUModel      int               `json:"cpu_model"`
+	CPUModel      string            `json:"cpu_model"`
 	CPUCores      int               `json:"cpu_cores"`
 	RAMTotalBytes uint64            `json:"ram_total_bytes"`
 	Labels        map[string]string `json:"labels"`
@@ -41,7 +41,7 @@ type View struct {
 	Hostname      string            `json:"hostname"`
 	OS            string            `json:"os"`
 	Arch          string            `json:"arch"`
-	CPUModel      int               `json:"cpu_model"`
+	CPUModel      string            `json:"cpu_model"`
 	CPUCores      int               `json:"cpu_cores"`
 	RAMTotalBytes uint64            `json:"ram_total_bytes"`
 	Labels        map[string]string `json:"labels"`
@@ -56,7 +56,7 @@ type Registry struct {
 	mu      sync.RWMutex
 	workers map[string]*Worker
 	now     func() time.Time
-	// reported is a placeholder for the Sweep step (Step 1.5).
+	// reported maps worker id -> last status reported by Sweep.
 	reported map[string]string
 }
 
@@ -94,6 +94,7 @@ func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
 	if !ok {
 		w = &Worker{ID: id}
 		r.workers[id] = w
+		r.reported[id] = "pending" // last REPORTED starts at pending
 	}
 
 	w.RAMTotalBytes = hb.RAMTotalBytes
@@ -152,7 +153,7 @@ func (r *Registry) List() []*View {
 // the SHA-256 hash of the secret; the plain secret is returned once by the
 // handler and never persisted. Status is computed on read via StatusFor.
 // Caller must not hold the lock; Register acquires it internally.
-func (r *Registry) Register(id, hostname, os, arch string, cpuModel int, cpuCores int, ramTotalBytes uint64, secretHash [32]byte) {
+func (r *Registry) Register(id, hostname, os, arch string, cpuModel string, cpuCores int, ramTotalBytes uint64, secretHash [32]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -165,9 +166,10 @@ func (r *Registry) Register(id, hostname, os, arch string, cpuModel int, cpuCore
 		CPUCores:      cpuCores,
 		RAMTotalBytes: ramTotalBytes,
 		SecretHash:    secretHash,
-		LastSeen:      r.now(),
-		Status:        StatusFor(r.now(), r.now()),
+		LastSeen:      time.Time{}, // zero: no heartbeat yet -> "pending"
+		Status:        "pending",
 	}
+	r.reported[id] = "pending" // last REPORTED starts at pending
 }
 
 // toView builds a View from a Worker, copying maps and slices so the caller
