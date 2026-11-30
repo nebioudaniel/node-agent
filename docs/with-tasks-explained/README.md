@@ -15,6 +15,7 @@ This directory contains educational explanations for each implementation task in
 | `task-007` | Agent client and heartbeat loop | Step 1.8 | [task-007-agent-client.md](./task-007-agent-client.md) |
 | `task-008` | Wire agent to coordinator | Step 1.9 | [task-008-agent-wiring.md](./task-008-agent-wiring.md) |
 | `task-009` | Join tokens and registration enforcement | Step 1.10 | [task-009-join-tokens.md](./task-009-join-tokens.md) |
+| `task-010` | Three-agent HTTP integration test | Step 1.11 | [task-010-agent-integration-test.md](./task-010-agent-integration-test.md) |
 
 ## Conventions
 
