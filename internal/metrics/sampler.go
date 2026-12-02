@@ -15,25 +15,25 @@ import (
 // Snapshot is one point-in-time resource reading for a worker machine.
 type Snapshot struct {
 	CPUPercent        float64
-	RAMTotalBytes    uint64
+	RAMTotalBytes     uint64
 	RAMAvailableBytes uint64
-	DiskFreeBytes    uint64
+	DiskFreeBytes     uint64
 }
 
 // Sampler periodically measures the local machine and exposes the latest
 // snapshot. The running window keeps the last few CPU readings so Latest can
 // publish an average instead of trusting a single noisy sample.
 type Sampler struct {
-	mu      sync.RWMutex
+	mu     sync.RWMutex
 	window []float64
 	latest Snapshot
 }
 
 const (
-	defaultInterval   = 2 * time.Second
-	windowSize        = 3
-	cpuMeasureFor     = time.Second
-	diskUsagePath     = "/"
+	defaultInterval = 2 * time.Second
+	windowSize      = 3
+	cpuMeasureFor   = time.Second
+	diskUsagePath   = "/"
 )
 
 // NewSampler creates an empty Sampler. dataDir is accepted for future on-disk
@@ -101,7 +101,7 @@ func (s *Sampler) Latest() Snapshot {
 	defer s.mu.RUnlock()
 
 	return Snapshot{
-		CPUPercent:         Average(s.window),
+		CPUPercent:        Average(s.window),
 		RAMTotalBytes:     s.latest.RAMTotalBytes,
 		RAMAvailableBytes: s.latest.RAMAvailableBytes,
 		DiskFreeBytes:     s.latest.DiskFreeBytes,

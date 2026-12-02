@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"node-agent/internal/api"
+	"node-agent/internal/metrics"
 	"node-agent/internal/specs"
 )
 
@@ -31,6 +32,14 @@ type Client struct {
 	dir               string
 	log               *slog.Logger
 	heartbeatInterval time.Duration // unexported; tests may set (default 5s)
+	sampler           Sampler       // nil -> placeholder metrics in heartbeats
+}
+
+// Sampler provides the latest resource usage snapshot that goes into a
+// heartbeat. *metrics.Sampler satisfies it; tests substitute a fake so they
+// stay deterministic.
+type Sampler interface {
+	Latest() metrics.Snapshot
 }
 
 const (
@@ -60,6 +69,28 @@ func (c *Client) SetHeartbeatInterval(d time.Duration) {
 	if d > 0 {
 		c.heartbeatInterval = d
 	}
+}
+
+// SetSampler sets the source of the latest resource usage snapshot that the
+// heartbeat is built from. It is intended for the agent wiring and for tests
+// that need deterministic numbers. A nil sampler keeps the placeholder metrics.
+func (c *Client) SetSampler(s Sampler) {
+	c.sampler = s
+}
+
+// latestSnapshot returns the snapshot a heartbeat should be built from. It
+// prefers the injected sampler and falls back to placeholder metrics derived
+// from the collected specs when no sampler is set. RAMAvailableBytes is clamped
+// so it can never exceed RAMTotalBytes.
+func (c *Client) latestSnapshot(s specs.Specs) metrics.Snapshot {
+	if c.sampler == nil {
+		return metrics.Snapshot{CPUPercent: 0, RAMTotalBytes: s.TotalRAM, RAMAvailableBytes: s.TotalRAM}
+	}
+	snap := c.sampler.Latest()
+	if snap.RAMAvailableBytes > snap.RAMTotalBytes {
+		snap.RAMAvailableBytes = snap.RAMTotalBytes
+	}
+	return snap
 }
 
 // Register creates a new worker identity via the coordinator and saves it.
@@ -209,14 +240,15 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 			}
 
 			seq++
+			snap := c.latestSnapshot(s)
 			hb := api.Heartbeat{
 				WorkerID:          c.id.WorkerID,
 				Seq:               seq,
 				SentAt:            time.Now(),
 				AgentVersion:      "",
-				CPUPercent:        0,
-				RAMTotalBytes:     s.TotalRAM,
-				RAMAvailableBytes: s.TotalRAM,
+				CPUPercent:        snap.CPUPercent,
+				RAMTotalBytes:     snap.RAMTotalBytes,
+				RAMAvailableBytes: snap.RAMAvailableBytes,
 				ActiveTasks:       0,
 				LoadedModels:      []string{},
 			}

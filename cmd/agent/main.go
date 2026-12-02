@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"node-agent/internal/agent"
+	"node-agent/internal/metrics"
 	"node-agent/internal/server"
 	"node-agent/internal/specs"
 )
@@ -99,7 +100,15 @@ func run() int {
 
 	var wg sync.WaitGroup
 	if !standalone {
+		sampler := metrics.NewSampler("")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sampler.Run(ctx, 2*time.Second)
+		}()
+
 		client := agent.NewClient(*coordinator, *dataDir, slog.Default())
+		client.SetSampler(sampler)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
