@@ -157,7 +157,7 @@ func TestClientRunNormalSeq(t *testing.T) {
 	done := make(chan struct{})
 	go func() { c.Run(ctx, "tok", testSpecs()); close(done) }()
 
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if fc.hbCountVal() >= 3 {
 			break

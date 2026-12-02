@@ -55,6 +55,8 @@ The dashboard simply displays the value it receives.
 | `web/src/app/layout.tsx` | Layout | Title/description metadata changed to Team Compute. |
 | `Makefile` | Commands | Added `web-install`, `web-dev`, `web-build`, `web-lint`. |
 | `README.md` | Docs | Added a "Run the dashboard" section. |
+| `web/go.mod` | Go module boundary | Keeps the root module's `./...` patterns out of `web/node_modules`. |
+| `internal/agent/client_test.go` | Test robustness | Widened one 500ms wait to 5s after a load-related flake. |
 | `docs/with-tasks-explained/task-015-dashboard.md` | This document | Created. |
 | `docs/with-tasks-explained/README.md` | Index | Added task 015. |
 
@@ -213,7 +215,17 @@ The `pnpm-lock.yaml` warning comes from a lockfile in `/Users/admin`, above this
 repository. It is informational and does not affect this app.
 
 The Go suite was not changed by this step, but it is still run before merging
-(see the merge report).
+(see the merge report). Two small fixes were needed once `web/` existed:
+
+- `npm` installs a dependency that happens to contain a Go package
+  (`web/node_modules/flatted/golang/pkg/flatted`). Go's `./...` pattern walks
+  into it, so `go test ./...` tried to test a third-party package. An empty
+  `web/go.mod` creates a module boundary; the root commands skip it. CI does a
+  fresh checkout without `node_modules`, so this mainly keeps local runs clean.
+- The first `-count=3` run under load exposed a pre-existing timing flake in
+  `TestClientRunNormalSeq` (`got 2 heartbeats, want >=3`). The test waited only
+  500ms for three 10ms heartbeats. The deadline is now 5s; the assertion is
+  unchanged.
 
 Manual end-to-end check through the proxy, with three agents on distinct data
 directories and ports:
