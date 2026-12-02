@@ -17,6 +17,7 @@ This directory contains educational explanations for each implementation task in
 | `task-009` | Join tokens and registration enforcement | Step 1.10 | [task-009-join-tokens.md](./task-009-join-tokens.md) |
 | `task-010` | Three-agent HTTP integration test | Step 1.11 | [task-010-agent-integration-test.md](./task-010-agent-integration-test.md) |
 | `task-011` | PostgreSQL persistence | Step 1.12 | [task-011-postgres-persistence.md](./task-011-postgres-persistence.md) |
+| `task-012` | Metrics Sampler | Step 2.1 | [task-012-metrics-sampler.md](./task-012-metrics-sampler.md) |
 
 ## Conventions
 
