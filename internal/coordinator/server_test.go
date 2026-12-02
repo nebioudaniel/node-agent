@@ -374,7 +374,8 @@ func TestHandleHeartbeatFullFlow(t *testing.T) {
 	reg := registry.New(nil)
 	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	h := NewHandler(reg, NewTokenStore(nil), "test-admin-key") // full mux with requireWorker + routes
+	admin, adminCookie := testAdmin(t)
+	h := NewHandler(reg, NewTokenStore(nil), admin) // full mux with requireWorker + routes
 
 	// Valid authenticated heartbeat through the real route.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -401,6 +402,7 @@ func TestHandleHeartbeatFullFlow(t *testing.T) {
 
 	// GET /v1/workers shows the worker online with right hostname and last.cpu_percent.
 	listReq := httptest.NewRequest(http.MethodGet, "/v1/workers", nil)
+	listReq.AddCookie(adminCookie)
 	listRec := httptest.NewRecorder()
 	h.ServeHTTP(listRec, listReq)
 
@@ -496,7 +498,8 @@ func TestWorkerStatusWithFakeClock(t *testing.T) {
 	reg := registry.New(now)
 	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	h := NewHandler(reg, NewTokenStore(nil), "test-admin-key")
+	admin, adminCookie := testAdmin(t)
+	h := NewHandler(reg, NewTokenStore(nil), admin)
 
 	// Send a heartbeat to stamp LastSeen at current time.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -510,6 +513,7 @@ func TestWorkerStatusWithFakeClock(t *testing.T) {
 
 	getStatus := func() string {
 		req := httptest.NewRequest(http.MethodGet, "/v1/workers", nil)
+		req.AddCookie(adminCookie)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		var workers []*registry.View
@@ -548,7 +552,8 @@ func TestCPUModelIsString(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create join token: %v", err)
 	}
-	h := NewHandler(reg, store, "test-admin-key")
+	admin, adminCookie := testAdmin(t)
+	h := NewHandler(reg, store, admin)
 
 	// Register with real specs, CPU model "Test CPU".
 	specsJSON := `{"hostname":"test-machine","os":"darwin","arch":"amd64","cpu":"Test CPU","cores":4,"total_ram":8000000000}`
@@ -562,6 +567,7 @@ func TestCPUModelIsString(t *testing.T) {
 
 	// GET /v1/workers must contain "cpu_model":"Test CPU" (string), not 0.
 	listReq := httptest.NewRequest(http.MethodGet, "/v1/workers", nil)
+	listReq.AddCookie(adminCookie)
 	listRec := httptest.NewRecorder()
 	h.ServeHTTP(listRec, listReq)
 	body := listRec.Body.String()

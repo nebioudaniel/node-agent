@@ -72,16 +72,18 @@ func main() {
 		slog.Warn("DATABASE_URL is not set; using in-memory storage")
 	}
 
-	// TC_ADMIN_KEY protects POST /v1/join-tokens. If it is unset or empty the
-	// endpoint refuses every request; an empty key is never "no auth".
-	adminKey := os.Getenv("TC_ADMIN_KEY")
-	if adminKey == "" {
-		slog.Warn("TC_ADMIN_KEY is empty; join-token creation is disabled")
+	// TC_ADMIN_PASSWORD protects the admin endpoints. It is hashed with bcrypt
+	// at startup and only the hash is kept in memory. If it is unset or empty,
+	// every admin login is refused; an empty password is never "no auth".
+	adminPassword := os.Getenv("TC_ADMIN_PASSWORD")
+	if adminPassword == "" {
+		slog.Warn("TC_ADMIN_PASSWORD is empty; admin login is disabled")
 	}
+	admin := coordinator.NewAdminAuth(nil, adminPassword)
 
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: coordinator.NewHandler(reg, tokens, adminKey),
+		Handler: coordinator.NewHandler(reg, tokens, admin),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.
