@@ -19,6 +19,7 @@ This directory contains educational explanations for each implementation task in
 | `task-011` | PostgreSQL persistence | Step 1.12 | [task-011-postgres-persistence.md](./task-011-postgres-persistence.md) |
 | `task-012` | Metrics Sampler | Step 2.1 | [task-012-metrics-sampler.md](./task-012-metrics-sampler.md) |
 | `task-013` | Live Heartbeat Numbers | Step 2.2 | [task-013-live-heartbeat.md](./task-013-live-heartbeat.md) |
+| `task-014` | Admin Login with Password and Sessions | Step 2.3 | [task-014-admin-login.md](./task-014-admin-login.md) |
 
 ## Conventions
 
