@@ -59,7 +59,7 @@ func TestThreeAgentHeartbeatIntegration(t *testing.T) {
 		t.Fatalf("create join token: %v", err)
 	}
 
-	srv := httptest.NewServer(NewHandler(reg, tokens, "integration-admin-key"))
+	srv := httptest.NewServer(NewHandler(reg, tokens, NewAdminAuth(nil, "integration-admin-key")))
 
 	hostnames := []string{"agent-a", "agent-b", "agent-c"}
 	clients := make([]*agent.Client, len(hostnames))

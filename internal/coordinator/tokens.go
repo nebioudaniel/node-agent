@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"sync"
@@ -154,17 +153,4 @@ func copyTokenLabels(labels map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
-}
-
-// adminKeyMatches compares got with want in constant time. An empty configured
-// key never matches: an unset TC_ADMIN_KEY must disable the endpoint, not
-// open it. Both values are hashed first so the comparison length does not
-// depend on the configured key.
-func adminKeyMatches(got, want string) bool {
-	if want == "" {
-		return false
-	}
-	gotHash := sha256.Sum256([]byte(got))
-	wantHash := sha256.Sum256([]byte(want))
-	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
 }

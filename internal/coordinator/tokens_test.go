@@ -196,56 +196,49 @@ func TestTokenStoreConcurrentConsumeHonorsMaxUses(t *testing.T) {
 	}
 }
 
-func TestAdminKeyMatches(t *testing.T) {
-	tests := []struct {
-		name string
-		got  string
-		want string
-		ok   bool
-	}{
-		{"empty configured key never matches", "", "", false},
-		{"empty configured key rejects provided key", "anything", "", false},
-		{"matching", "secret", "secret", true},
-		{"wrong", "wrong", "secret", false},
-		{"empty provided", "", "secret", false},
-		{"prefix", "sec", "secret", false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := adminKeyMatches(tc.got, tc.want); got != tc.ok {
-				t.Fatalf("adminKeyMatches(%q, %q) = %v, want %v", tc.got, tc.want, got, tc.ok)
-			}
-		})
-	}
-}
-
 func TestCreateJoinTokenEndpointAuth(t *testing.T) {
-	const adminKey = "admin-secret"
+	const password = "admin-secret"
 	body := `{"ttl_seconds":3600,"max_uses":1,"labels":{"pool":"gpu"}}`
+
+	// newServer builds a handler with a fresh admin store. The returned cookie is
+	// only set when valid is true.
+	newServer := func(t *testing.T, valid bool) (http.Handler, *http.Cookie) {
+		t.Helper()
+		admin := fastAdminAuth(nil, password)
+		var cookie *http.Cookie
+		if valid {
+			id, _, ok := admin.StartSession(password)
+			if !ok {
+				t.Fatal("StartSession with the configured password failed")
+			}
+			cookie = &http.Cookie{Name: adminSessionCookie, Value: id}
+		}
+		return NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), admin), cookie
+	}
 
 	tests := []struct {
 		name       string
-		configured string
-		header     string
+		valid      bool
+		cookie     *http.Cookie
 		wantStatus int
 	}{
-		{"missing key", adminKey, "", http.StatusUnauthorized},
-		{"wrong key", adminKey, "wrong-key", http.StatusUnauthorized},
-		{"empty configured key rejects empty header", "", "", http.StatusUnauthorized},
-		{"empty configured key rejects any header", "", adminKey, http.StatusUnauthorized},
-		{"correct key", adminKey, adminKey, http.StatusCreated},
+		{"missing cookie", false, nil, http.StatusUnauthorized},
+		{"unknown cookie", false, &http.Cookie{Name: adminSessionCookie, Value: "not-a-session"}, http.StatusUnauthorized},
+		{"valid cookie", true, nil, http.StatusCreated},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reg := registry.New(nil)
-			store := NewTokenStore(newFakeClock().Now)
-			h := NewHandler(reg, store, tc.configured)
+			h, validCookie := newServer(t, tc.valid)
+			cookie := tc.cookie
+			if tc.valid {
+				cookie = validCookie
+			}
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/join-tokens", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
-			if tc.header != "" {
-				req.Header.Set("X-Admin-Key", tc.header)
+			if cookie != nil {
+				req.AddCookie(cookie)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -255,16 +248,38 @@ func TestCreateJoinTokenEndpointAuth(t *testing.T) {
 			}
 		})
 	}
+
+	// An unset admin password must refuse every login, so no session can ever be
+	// minted and the token endpoint stays closed.
+	t.Run("empty configured password refuses login", func(t *testing.T) {
+		admin := NewAdminAuth(nil, "")
+		h := NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), admin)
+
+		loginReq := httptest.NewRequest(http.MethodPost, "/v1/admin/login", strings.NewReader(`{"password":""}`))
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, loginReq)
+		if loginRec.Code != http.StatusUnauthorized {
+			t.Fatalf("login status = %d, want 401", loginRec.Code)
+		}
+		if len(loginRec.Result().Cookies()) != 0 {
+			t.Fatalf("login with empty password set a cookie: %v", loginRec.Result().Cookies())
+		}
+	})
 }
 
 func TestCreateJoinTokenEndpointResponse(t *testing.T) {
 	clock := newFakeClock()
 	store := NewTokenStore(clock.Now)
-	h := NewHandler(registry.New(nil), store, "admin-secret")
+	admin := fastAdminAuth(nil, "admin-secret")
+	sessionID, _, ok := admin.StartSession("admin-secret")
+	if !ok {
+		t.Fatal("StartSession failed")
+	}
+	h := NewHandler(registry.New(nil), store, admin)
 
 	body := `{"ttl_seconds":3600,"max_uses":3,"labels":{"pool":"gpu"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/join-tokens", strings.NewReader(body))
-	req.Header.Set("X-Admin-Key", "admin-secret")
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: sessionID})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -298,11 +313,16 @@ func TestCreateJoinTokenEndpointResponse(t *testing.T) {
 
 func TestCreateJoinTokenEndpointBodyTooLarge(t *testing.T) {
 	store := NewTokenStore(newFakeClock().Now)
-	h := NewHandler(registry.New(nil), store, "admin-secret")
+	admin := fastAdminAuth(nil, "admin-secret")
+	sessionID, _, ok := admin.StartSession("admin-secret")
+	if !ok {
+		t.Fatal("StartSession failed")
+	}
+	h := NewHandler(registry.New(nil), store, admin)
 
 	large := `{"ttl_seconds":3600,"max_uses":1,"labels":{"x":"` + strings.Repeat("a", 1<<20) + `"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/join-tokens", strings.NewReader(large))
-	req.Header.Set("X-Admin-Key", "admin-secret")
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: sessionID})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -319,7 +339,8 @@ func TestRegisterAppliesTokenLabelsToList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	h := NewHandler(reg, store, "admin-secret")
+	admin, adminCookie := testAdmin(t)
+	h := NewHandler(reg, store, admin)
 
 	specsJSON := `{"hostname":"test-machine","os":"darwin","arch":"amd64","cpu":"Test CPU","cores":4,"total_ram":8000000000}`
 	regReq := httptest.NewRequest(http.MethodPost, "/v1/workers/register",
@@ -341,6 +362,7 @@ func TestRegisterAppliesTokenLabelsToList(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/v1/workers", nil)
+	listReq.AddCookie(adminCookie)
 	listRec := httptest.NewRecorder()
 	h.ServeHTTP(listRec, listReq)
 	if listRec.Code != http.StatusOK {

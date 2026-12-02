@@ -18,30 +18,31 @@ import (
 
 // Server holds the dependencies for coordinator HTTP handlers.
 type Server struct {
-	reg      *registry.Registry
-	tokens   *TokenStore
-	adminKey string
-	log      *slog.Logger
+	reg    *registry.Registry
+	tokens *TokenStore
+	admin  *AdminAuth
+	log    *slog.Logger
 }
 
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
-// list, and join-token routes. The registry and token store are injected so
-// they can be shared and tested independently. adminKey comes from the
-// TC_ADMIN_KEY environment variable; an empty key disables join-token
-// creation (the endpoint still exists and rejects every request).
-func NewHandler(reg *registry.Registry, tokens *TokenStore, adminKey string) http.Handler {
+// admin login, worker list, and join-token routes. The registry, token store,
+// and admin auth are injected so they can be shared and tested independently.
+// An AdminAuth built from an empty password refuses every admin login.
+func NewHandler(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth) http.Handler {
 	s := &Server{
-		reg:      reg,
-		tokens:   tokens,
-		adminKey: adminKey,
-		log:      slog.Default(),
+		reg:    reg,
+		tokens: tokens,
+		admin:  admin,
+		log:    slog.Default(),
 	}
 	mux := http.NewServeMux()
 	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
-	mux.HandleFunc("GET /v1/workers", s.handleListWorkers)
-	mux.HandleFunc("POST /v1/join-tokens", s.handleCreateJoinToken)
+	mux.HandleFunc("POST /v1/admin/login", s.handleAdminLogin)
+	// The worker list and join-token creation are admin-only.
+	mux.HandleFunc("GET /v1/workers", s.requireAdmin(s.handleListWorkers))
+	mux.HandleFunc("POST /v1/join-tokens", s.requireAdmin(s.handleCreateJoinToken))
 	return mux
 }
 
@@ -113,6 +114,73 @@ func bearerToken(header string) (token string, ok bool) {
 	return token, true
 }
 
+// requireAdmin is HTTP middleware that requires a valid admin session cookie.
+// It returns 401 with a generic message when the cookie is missing, unknown, or
+// expired. The session id is never logged.
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie(adminSessionCookie)
+		if err != nil || s.admin == nil || !s.admin.ValidSession(cookie.Value) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+type adminLoginRequest struct {
+	Password string `json:"password"`
+}
+
+// handleAdminLogin verifies {"password":"..."} against the bcrypt hash and, on
+// success, sets an HttpOnly, SameSite=Lax session cookie. Every failed attempt
+// returns the same 401 message after a small delay. The password, hash, and
+// session id are never logged.
+func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var req adminLoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	var (
+		id        string
+		expiresAt time.Time
+		ok        bool
+	)
+	if s.admin != nil {
+		id, expiresAt, ok = s.admin.StartSession(req.Password)
+	}
+	if !ok {
+		time.Sleep(adminFailureDelay)
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminSessionCookie,
+		Value:    id,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  expiresAt,
+		MaxAge:   int(adminSessionTTL / time.Second),
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
+		s.log.Error("encode admin login response failed", "err", err)
+	}
+}
+
 // handleHeartbeat decodes and validates a heartbeat, records it in the registry,
 // and returns 200 with api.HeartbeatResponse. Authentication is handled by
 // requireWorker. Body is limited to 1 MB. Never trusts hb.SentAt for LastSeen.
@@ -181,17 +249,10 @@ type createJoinTokenResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// handleCreateJoinToken handles POST /v1/join-tokens. It is an admin-only
-// endpoint: the X-Admin-Key header must equal TC_ADMIN_KEY. An empty
-// configured key rejects every request, including one with an empty header.
-// The response contains the plain token exactly once; the token and key are
-// never logged.
+// handleCreateJoinToken handles POST /v1/join-tokens. It is wrapped by
+// requireAdmin, so only a valid admin session reaches it. The response contains
+// the plain token exactly once; the token is never logged.
 func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
-	if !adminKeyMatches(r.Header.Get("X-Admin-Key"), s.adminKey) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 
 	var req createJoinTokenRequest
