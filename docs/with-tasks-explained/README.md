@@ -20,6 +20,7 @@ This directory contains educational explanations for each implementation task in
 | `task-012` | Metrics Sampler | Step 2.1 | [task-012-metrics-sampler.md](./task-012-metrics-sampler.md) |
 | `task-013` | Live Heartbeat Numbers | Step 2.2 | [task-013-live-heartbeat.md](./task-013-live-heartbeat.md) |
 | `task-014` | Admin Login with Password and Sessions | Step 2.3 | [task-014-admin-login.md](./task-014-admin-login.md) |
+| `task-015` | Next.js Worker Dashboard | Step 2.4 | [task-015-dashboard.md](./task-015-dashboard.md) |
 
 ## Conventions
 

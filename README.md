@@ -55,6 +55,29 @@ curl -i -X POST localhost:9090/v1/workers/wrk_test/heartbeat \
 
 A valid heartbeat returns `200`. An invalid one (for example `ram_available_bytes` larger than `ram_total_bytes`) returns `400` with a readable error.
 
+## Run the dashboard
+
+The dashboard is a Next.js app in `web/`. It proxies `/api/*` to the
+coordinator at `http://localhost:9090/*`, so start the coordinator first with an
+admin password:
+
+```
+TC_ADMIN_PASSWORD='choose-something' make run-coordinator
+```
+
+Then, in another terminal:
+
+```
+make web-install   # first time only
+make web-dev
+```
+
+Open <http://localhost:3000>, sign in with the admin password, and the worker
+table refreshes every 3 seconds. Workers show green when online, amber when
+stale (no heartbeat for 15s), red when offline (45s), and grey while pending.
+
+`make web-build` and `make web-lint` check the dashboard the same way CI would.
+
 ## Development
 
 ```
