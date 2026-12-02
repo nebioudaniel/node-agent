@@ -21,6 +21,7 @@ This directory contains educational explanations for each implementation task in
 | `task-013` | Live Heartbeat Numbers | Step 2.2 | [task-013-live-heartbeat.md](./task-013-live-heartbeat.md) |
 | `task-014` | Admin Login with Password and Sessions | Step 2.3 | [task-014-admin-login.md](./task-014-admin-login.md) |
 | `task-015` | Next.js Worker Dashboard | Step 2.4 | [task-015-dashboard.md](./task-015-dashboard.md) |
+| `task-016` | Label Filter on the Dashboard | Step 2.5 | [task-016-label-filter.md](./task-016-label-filter.md) |
 
 ## Conventions
 

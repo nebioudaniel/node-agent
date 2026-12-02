@@ -53,6 +53,7 @@ export default function WorkersTable() {
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [labelFilter, setLabelFilter] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -86,14 +87,44 @@ export default function WorkersTable() {
     };
   }, []);
 
+  // Every distinct label value across all workers, for the filter dropdown.
+  const labelOptions = Array.from(
+    new Set(workers.flatMap((worker) => Object.values(worker.labels ?? {}))),
+  ).sort();
+
+  const visibleWorkers =
+    labelFilter === ""
+      ? workers
+      : workers.filter((worker) =>
+          Object.values(worker.labels ?? {}).includes(labelFilter),
+        );
+
   return (
     <section className="w-full">
-      <div className="mb-4 flex items-baseline justify-between">
+      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-3">
         <h2 className="text-lg font-semibold">Workers</h2>
-        <p className="text-sm text-zinc-500">
-          {workers.length} {workers.length === 1 ? "worker" : "workers"} · refreshes
-          every {REFRESH_MS / 1000}s
-        </p>
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">
+            Label
+            <select
+              value={labelFilter}
+              onChange={(event) => setLabelFilter(event.target.value)}
+              className="rounded border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-900 outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+            >
+              <option value="">All labels</option>
+              {labelOptions.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="text-sm text-zinc-500">
+            {visibleWorkers.length} of {workers.length}{" "}
+            {workers.length === 1 ? "worker" : "workers"} · refreshes every{" "}
+            {REFRESH_MS / 1000}s
+          </p>
+        </div>
       </div>
 
       {error ? (
@@ -117,7 +148,7 @@ export default function WorkersTable() {
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {workers.map((worker) => (
+            {visibleWorkers.map((worker) => (
               <tr key={worker.id} className="bg-white dark:bg-zinc-950">
                 <td className="px-4 py-3 font-medium">{worker.hostname}</td>
                 <td className="px-4 py-3 text-zinc-600 dark:text-zinc-400">
@@ -156,6 +187,16 @@ export default function WorkersTable() {
                   className="px-4 py-8 text-center text-zinc-500"
                 >
                   No workers have registered yet.
+                </td>
+              </tr>
+            ) : null}
+            {loaded && workers.length > 0 && visibleWorkers.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={8}
+                  className="px-4 py-8 text-center text-zinc-500"
+                >
+                  No workers match the label “{labelFilter}”.
                 </td>
               </tr>
             ) : null}
