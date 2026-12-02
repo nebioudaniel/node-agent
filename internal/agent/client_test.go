@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"node-agent/internal/api"
+	"node-agent/internal/metrics"
 	"node-agent/internal/specs"
 )
 
@@ -27,6 +28,7 @@ type fakeCoord struct {
 
 	seqs  []int
 	auths []string
+	hbs   []api.Heartbeat
 
 	workerID string
 	secret   string
@@ -62,6 +64,7 @@ func (fc *fakeCoord) handler() http.Handler {
 		fc.mu.Lock()
 		fc.seqs = append(fc.seqs, int(hb.Seq))
 		fc.auths = append(fc.auths, auth)
+		fc.hbs = append(fc.hbs, hb)
 		fc.mu.Unlock()
 
 		status := http.StatusOK
@@ -103,15 +106,38 @@ func (fc *fakeCoord) authsCopy() []string {
 	return out
 }
 
+func (fc *fakeCoord) hbsCopy() []api.Heartbeat {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	out := make([]api.Heartbeat, len(fc.hbs))
+	copy(out, fc.hbs)
+	return out
+}
+
+// fakeSampler is a deterministic Sampler for client tests.
+type fakeSampler struct {
+	cpup     float64
+	ramTotal uint64
+	ramAvail uint64
+}
+
+func (f *fakeSampler) Latest() metrics.Snapshot {
+	return metrics.Snapshot{
+		CPUPercent:        f.cpup,
+		RAMTotalBytes:     f.ramTotal,
+		RAMAvailableBytes: f.ramAvail,
+	}
+}
+
 func testSpecs() specs.Specs {
 	return specs.Specs{Hostname: "test", OS: "darwin", Arch: "amd64", CPU: "Test CPU", Cores: 4, TotalRAM: 8_000_000_000}
 }
 
 type testHandler struct{}
 
-func (h *testHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *testHandler) Enabled(context.Context, slog.Level) bool  { return true }
 func (h *testHandler) Handle(context.Context, slog.Record) error { return nil }
-func (h *testHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *testHandler) WithAttrs([]slog.Attr) slog.Handler        { return h }
 func (h *testHandler) WithGroup(string) slog.Handler             { return h }
 
 func newTestLogger() *slog.Logger {
@@ -333,5 +359,79 @@ func TestClient400NoTightLoop(t *testing.T) {
 
 	if fc.hbCountVal() > 20 {
 		t.Errorf("hbCount = %d, possible tight loop on 400", fc.hbCountVal())
+	}
+}
+
+func TestClientHeartbeatUsesSamplerSnapshot(t *testing.T) {
+	fc := newFakeCoord(func(n int) int { return http.StatusOK })
+	srv := httptest.NewServer(fc.handler())
+	defer srv.Close()
+
+	fake := &fakeSampler{cpup: 33, ramTotal: 8_000_000_000, ramAvail: 4_000_000_000}
+	dir := t.TempDir()
+	c := NewClient(srv.URL, dir, newTestLogger())
+	c.SetHeartbeatInterval(10 * time.Millisecond)
+	c.SetSampler(fake)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx, "tok", testSpecs()); close(done) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(fc.hbsCopy()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	hbs := fc.hbsCopy()
+	if len(hbs) == 0 {
+		t.Fatal("no heartbeat was captured")
+	}
+	if hbs[0].CPUPercent != 33 {
+		t.Errorf("heartbeat CPUPercent = %v, want 33 (from sampler)", hbs[0].CPUPercent)
+	}
+	if hbs[0].RAMTotalBytes != 8_000_000_000 {
+		t.Errorf("heartbeat RAMTotalBytes = %d, want 8000000000 (from sampler)", hbs[0].RAMTotalBytes)
+	}
+	if hbs[0].RAMAvailableBytes != 4_000_000_000 {
+		t.Errorf("heartbeat RAMAvailableBytes = %d, want 4000000000 (from sampler)", hbs[0].RAMAvailableBytes)
+	}
+}
+
+func TestClientHeartbeatClampsRAMAvailableToTotal(t *testing.T) {
+	fc := newFakeCoord(func(n int) int { return http.StatusOK })
+	srv := httptest.NewServer(fc.handler())
+	defer srv.Close()
+
+	// The sampler reports more available RAM than total: the heartbeat must
+	// clamp so the coordinator never receives an impossible value.
+	fake := &fakeSampler{cpup: 5, ramTotal: 8_000_000_000, ramAvail: 9_000_000_000}
+	dir := t.TempDir()
+	c := NewClient(srv.URL, dir, newTestLogger())
+	c.SetHeartbeatInterval(10 * time.Millisecond)
+	c.SetSampler(fake)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx, "tok", testSpecs()); close(done) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(fc.hbsCopy()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	hbs := fc.hbsCopy()
+	if len(hbs) == 0 {
+		t.Fatal("no heartbeat was captured")
+	}
+	if hbs[0].RAMAvailableBytes > hbs[0].RAMTotalBytes {
+		t.Errorf("heartbeat RAMAvailableBytes = %d exceeds RAMTotalBytes = %d; want clamped value",
+			hbs[0].RAMAvailableBytes, hbs[0].RAMTotalBytes)
+	}
+	if hbs[0].RAMAvailableBytes != hbs[0].RAMTotalBytes {
+		t.Errorf("heartbeat RAMAvailableBytes = %d, want clamped RAMTotalBytes = %d", hbs[0].RAMAvailableBytes, hbs[0].RAMTotalBytes)
 	}
 }
