@@ -10,11 +10,17 @@ const (
 	MessageUnloadModel = "unload_model"
 	MessagePing        = "ping"
 	MessageDrain       = "drain"
+	MessageRunTask     = "run_task"
+	MessageCancelTask  = "cancel_task"
 
 	// Agent -> coordinator.
 	MessageModelState = "model_state"
 	MessagePong       = "pong"
 	MessageGoingAway  = "going_away"
+	MessageTaskStarted = "task_started"
+	MessageToken       = "token"
+	MessageTaskDone    = "task_done"
+	MessageTaskError   = "task_error"
 )
 
 // Model lifecycle states reported by the agent.
@@ -33,6 +39,43 @@ type Envelope struct {
 	LoadModel   *LoadModel   `json:"load_model,omitempty"`
 	UnloadModel *UnloadModel `json:"unload_model,omitempty"`
 	ModelState  *ModelState  `json:"model_state,omitempty"`
+	RunTask     *RunTask     `json:"run_task,omitempty"`
+	CancelTask  *CancelTask  `json:"cancel_task,omitempty"`
+	TaskStarted *TaskStarted `json:"task_started,omitempty"`
+	Token       *Token       `json:"token,omitempty"`
+	TaskDone    *TaskDone    `json:"task_done,omitempty"`
+	TaskError   *TaskError   `json:"task_error,omitempty"`
+}
+
+type RunTask struct {
+	TaskID    string `json:"task_id"`
+	Model     string `json:"model"`
+	Messages  []any  `json:"messages"`
+	MaxTokens int    `json:"max_tokens"`
+}
+
+type CancelTask struct {
+	TaskID string `json:"task_id"`
+}
+
+type TaskStarted struct {
+	TaskID string `json:"task_id"`
+}
+
+type Token struct {
+	TaskID string `json:"task_id"`
+	Text   string `json:"text"`
+}
+
+type TaskDone struct {
+	TaskID           string `json:"task_id"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+}
+
+type TaskError struct {
+	TaskID string `json:"task_id"`
+	Error  string `json:"error"`
 }
 
 // LoadModel tells an agent to download, verify, and serve one model.
