@@ -124,8 +124,28 @@ Status is derived from `last_seen` on every read; it is not stored in Postgres.
 | `GET` | `/v1/workers` | admin cookie | List workers |
 | `POST` | `/v1/join-tokens` | admin cookie | Create a join token |
 | `POST` | `/v1/admin/login` | password body | Start an admin session |
+| `POST` | `/v1/models` | admin cookie | Register model metadata (file must exist with the declared size) |
+| `GET` | `/v1/models` | admin cookie or worker Bearer | List registered models |
+| `GET` | `/v1/models/{name}/download` | worker Bearer | Download a model file (supports `Range` and `HEAD`) |
 | `GET` | `/health` (agent) | none | Agent liveness |
 | `GET` | `/specs` (agent) | none | Agent hardware specs |
+
+### Model files
+
+The coordinator serves model files from a directory chosen by `-models-dir` or
+`TC_MODELS_DIR` (default `./models`). The database stores metadata only, never
+the file. Register a model whose file is already present:
+
+```sh
+sha=$(shasum -a 256 ./models/tiny.gguf | awk '{print $1}')
+size=$(stat -f%z ./models/tiny.gguf)
+curl -s -b /tmp/tc-cookies.txt -X POST localhost:9090/v1/models \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"tiny\",\"file\":\"tiny.gguf\",\"sha256\":\"$sha\",\"size_bytes\":$size,\"min_ram_bytes\":1000000000,\"context\":4096}"
+```
+
+File names must be bare (no `/`, `\`, or `..`); anything else is rejected with
+400. Downloads use `http.ServeContent`, so `Range: bytes=0-99` returns `206`.
 
 ## Development
 

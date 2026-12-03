@@ -23,6 +23,7 @@ This directory contains educational explanations for each implementation task in
 | `task-015` | Next.js Worker Dashboard | Step 2.4 | [task-015-dashboard.md](./task-015-dashboard.md) |
 | `task-016` | Label Filter on the Dashboard | Step 2.5 | [task-016-label-filter.md](./task-016-label-filter.md) |
 | `task-017` | Phase 3 housekeeping: docs + drop `workers.status` | Step 0 | [task-017-housekeeping.md](./task-017-housekeeping.md) |
+| `task-018` | Model registry and download | Step 3.1 | [task-018-model-registry.md](./task-018-model-registry.md) |
 
 ## Conventions
 
