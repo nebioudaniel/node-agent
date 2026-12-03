@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"node-agent/internal/agent"
+	"node-agent/internal/agent/runtime"
 	"node-agent/internal/metrics"
 	"node-agent/internal/server"
 	"node-agent/internal/specs"
@@ -39,6 +40,7 @@ func run() int {
 	name := flag.String("name", "", "Override reported hostname")
 	coordinator := flag.String("coordinator", envDefault("TC_COORDINATOR", ""), "coordinator base URL (env TC_COORDINATOR)")
 	token := flag.String("token", envDefault("TC_TOKEN", ""), "join token sent on registration (env TC_TOKEN)")
+	llamaServer := flag.String("llama-server", "llama-server", "path to the llama-server binary")
 
 	defaultDataDir := ""
 	if dir, err := os.UserConfigDir(); err == nil {
@@ -97,6 +99,12 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The supervisor is wired to the agent's lifetime now; Step 3.4 calls
+	// Start for a model. Stop on every return path guarantees no llama-server
+	// outlives the agent.
+	supervisor := runtime.NewSupervisor(*llamaServer)
+	defer supervisor.Stop(5 * time.Second)
 
 	var wg sync.WaitGroup
 	if !standalone {

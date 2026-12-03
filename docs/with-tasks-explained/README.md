@@ -25,6 +25,7 @@ This directory contains educational explanations for each implementation task in
 | `task-017` | Phase 3 housekeeping: docs + drop `workers.status` | Step 0 | [task-017-housekeeping.md](./task-017-housekeeping.md) |
 | `task-018` | Model registry and download | Step 3.1 | [task-018-model-registry.md](./task-018-model-registry.md) |
 | `task-019` | Agent model store (resume + checksum) | Step 3.2 | [task-019-agent-model-store.md](./task-019-agent-model-store.md) |
+| `task-020` | Runtime supervisor (llama-server) | Step 3.3 | [task-020-supervisor.md](./task-020-supervisor.md) |
 
 ## Conventions
 
