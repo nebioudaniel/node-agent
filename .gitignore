@@ -7,3 +7,7 @@ bin/
 !/docs/offline/
 !/docs/with-tasks-explained/
 .DS_Store
+
+# model files and model storage
+*.gguf
+models/
