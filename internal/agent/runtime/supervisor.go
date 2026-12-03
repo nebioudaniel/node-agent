@@ -51,6 +51,7 @@ type Supervisor struct {
 
 	mu      sync.Mutex
 	state   State
+	model   string
 	baseURL string
 	cmd     *exec.Cmd
 	cancel  context.CancelFunc
@@ -90,6 +91,27 @@ func (s *Supervisor) BaseURL() string {
 	return s.baseURL
 }
 
+// LoadedModels returns the model name while llama-server is ready, and nil
+// otherwise. The heartbeat uses it so the coordinator's LoadedModels reflects
+// the actual process state instead of a stale guess.
+func (s *Supervisor) LoadedModels() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateReady || s.model == "" {
+		return nil
+	}
+	return []string{s.model}
+}
+
+// Model returns the name of the model the supervisor is currently starting or
+// serving, or "" when it is stopped. It is kept on failure so the agent can
+// report which model failed.
+func (s *Supervisor) Model() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.model
+}
+
 // Start launches llama-server for modelPath and returns immediately. The
 // supervisor then polls /health and transitions loading -> ready. It refuses to
 // start if a process is already loading or ready. The supplied context governs
@@ -115,6 +137,7 @@ func (s *Supervisor) Start(ctx context.Context, modelPath, name string, threads,
 	s.cancel = cancel
 	s.done = done
 	s.state = StateLoading
+	s.model = name
 	s.baseURL = ""
 	s.mu.Unlock()
 
@@ -152,6 +175,7 @@ func (s *Supervisor) Stop(timeout time.Duration) {
 
 	s.mu.Lock()
 	s.state = StateStopped
+	s.model = ""
 	s.baseURL = ""
 	s.cancel = nil
 	s.done = nil

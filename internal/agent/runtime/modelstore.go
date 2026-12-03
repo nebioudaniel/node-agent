@@ -32,8 +32,14 @@ type Store struct {
 	Dir string
 	// BaseURL is the coordinator root, e.g. "http://localhost:9090".
 	BaseURL string
-	// AuthToken is the worker secret sent as a Bearer token.
+	// AuthToken is the worker secret sent as a Bearer token. Token, when set,
+	// supersedes it; the agent uses Token because the secret only exists after
+	// registration.
 	AuthToken string
+	// Token returns the current worker secret. It is called for each download
+	// so a token that changes (re-registration) is picked up without rebuilding
+	// the store.
+	Token func() string
 	// Client is optional; http.DefaultClient is used when nil.
 	Client *http.Client
 }
@@ -50,11 +56,26 @@ func NewStore(dir, baseURL, authToken string, client *http.Client) *Store {
 // it is missing or fails its checksum. A corrupted local file is removed by
 // VerifySHA256 and replaced.
 func (s *Store) Ensure(ctx context.Context, m ModelInfo) (string, error) {
+	if strings.TrimSpace(s.BaseURL) == "" {
+		return "", errors.New("model store base URL is empty")
+	}
+	downloadURL := strings.TrimRight(s.BaseURL, "/") +
+		"/v1/models/" + neturl.PathEscape(m.Name) + "/download"
+	return s.EnsureURL(ctx, m, downloadURL)
+}
+
+// EnsureURL is Ensure with an explicit download URL. The command channel
+// supplies the URL, so it is validated against BaseURL again here: a bug in the
+// caller must not turn the agent into a downloader for an arbitrary host.
+func (s *Store) EnsureURL(ctx context.Context, m ModelInfo, rawURL string) (string, error) {
 	if err := validateFileName(m.File); err != nil {
 		return "", err
 	}
 	if s.Dir == "" {
 		return "", errors.New("model store directory is empty")
+	}
+	if err := s.validateCoordinatorURL(rawURL); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return "", fmt.Errorf("create model directory: %w", err)
@@ -74,19 +95,41 @@ func (s *Store) Ensure(ctx context.Context, m ModelInfo) (string, error) {
 		return "", fmt.Errorf("stat model: %w", err)
 	}
 
-	if strings.TrimSpace(s.BaseURL) == "" {
-		return "", errors.New("model store base URL is empty")
-	}
-	downloadURL := strings.TrimRight(s.BaseURL, "/") +
-		"/v1/models/" + neturl.PathEscape(m.Name) + "/download"
-
-	if err := Download(ctx, s.Client, downloadURL, s.AuthToken, path); err != nil {
+	if err := Download(ctx, s.Client, rawURL, s.bearerToken(), path); err != nil {
 		return "", err
 	}
 	if err := VerifySHA256(path, m.SHA256); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+// bearerToken returns the token for the next download request.
+func (s *Store) bearerToken() string {
+	if s.Token != nil {
+		return s.Token()
+	}
+	return s.AuthToken
+}
+
+// validateCoordinatorURL checks that rawURL uses the same scheme and host as
+// BaseURL. BaseURL is optional only for stores that never download.
+func (s *Store) validateCoordinatorURL(rawURL string) error {
+	if strings.TrimSpace(s.BaseURL) == "" {
+		return nil
+	}
+	base, err := neturl.Parse(s.BaseURL)
+	if err != nil {
+		return fmt.Errorf("parse model store base URL: %w", err)
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("parse model URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+		return fmt.Errorf("model URL %q does not point at the coordinator %s://%s", rawURL, base.Scheme, base.Host)
+	}
+	return nil
 }
 
 // Download fetches rawURL into dest. Bytes are written to dest+".part" first and

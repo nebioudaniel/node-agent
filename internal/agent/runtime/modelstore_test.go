@@ -312,3 +312,52 @@ func TestDownloadStopsOnContextCancel(t *testing.T) {
 		t.Fatal("Download did not stop after cancellation")
 	}
 }
+
+func TestEnsureURLSkipsSecondDownload(t *testing.T) {
+	content := []byte(strings.Repeat("twice", 100))
+	rec := &requestRecord{}
+	srv := modelServer(t, content, rec)
+
+	dir := t.TempDir()
+	store := NewStore(dir, srv.URL, "", srv.Client())
+	store.Token = func() string { return "dynamic-token" }
+
+	info := ModelInfo{
+		Name: "demo", File: "demo.gguf", SHA256: shaHex(content), SizeBytes: int64(len(content)),
+	}
+	url := srv.URL + "/v1/models/demo/download"
+
+	first, err := store.EnsureURL(context.Background(), info, url)
+	if err != nil {
+		t.Fatalf("first EnsureURL: %v", err)
+	}
+	second, err := store.EnsureURL(context.Background(), info, url)
+	if err != nil {
+		t.Fatalf("second EnsureURL: %v", err)
+	}
+	if first != second {
+		t.Errorf("paths differ: %q then %q", first, second)
+	}
+	if _, _, hits := rec.snapshot(); hits != 1 {
+		t.Errorf("server hit count = %d, want 1 for two EnsureURL calls", hits)
+	}
+	auth, _, _ := rec.snapshot()
+	if auth != "Bearer dynamic-token" {
+		t.Errorf("Authorization = %q, want the token from Token()", auth)
+	}
+}
+
+func TestEnsureURLRejectsOtherHost(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir, "http://coordinator.test:9090", "tok", nil)
+
+	_, err := store.EnsureURL(context.Background(), ModelInfo{
+		Name: "demo", File: "demo.gguf", SHA256: strings.Repeat("a", 64),
+	}, "http://evil.example/v1/models/demo/download")
+	if err == nil {
+		t.Fatal("EnsureURL accepted a URL for a different host")
+	}
+	if !strings.Contains(err.Error(), "does not point at the coordinator") {
+		t.Errorf("error = %q, want a coordinator mismatch", err)
+	}
+}

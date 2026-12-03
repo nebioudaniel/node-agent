@@ -107,6 +107,7 @@ func (c *Client) connectOnce(ctx context.Context, id Identity, handler *CommandH
 		return writeEnvelope(conn, env)
 	})
 	defer handler.SetSender(nil)
+	handler.ReportCurrentState()
 
 	// Tell the coordinator when the agent is shutting down, then close with a
 	// proper handshake. connCtx stops this goroutine on an ordinary disconnect.

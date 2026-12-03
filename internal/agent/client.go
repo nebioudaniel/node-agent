@@ -35,6 +35,7 @@ type Client struct {
 	log               *slog.Logger
 	heartbeatInterval time.Duration // unexported; tests may set (default 5s)
 	sampler           Sampler       // nil -> placeholder metrics in heartbeats
+	loadedModels      func() []string
 }
 
 // identity returns a copy of the current worker identity. The command channel
@@ -96,6 +97,39 @@ func (c *Client) SetHeartbeatInterval(d time.Duration) {
 // that need deterministic numbers. A nil sampler keeps the placeholder metrics.
 func (c *Client) SetSampler(s Sampler) {
 	c.sampler = s
+}
+
+// SetLoadedModels installs the source of model names reported in heartbeats.
+// The agent passes the supervisor's LoadedModels so the coordinator sees the
+// models llama-server is actually serving.
+func (c *Client) SetLoadedModels(f func() []string) {
+	c.loadedModels = f
+}
+
+// currentModels returns a non-nil snapshot for the heartbeat. Tests can read
+// LoadedModels without special-casing a nil source.
+func (c *Client) currentModels() []string {
+	if c.loadedModels == nil {
+		return []string{}
+	}
+	models := c.loadedModels()
+	if models == nil {
+		return []string{}
+	}
+	return models
+}
+
+// TokenFunc returns a function that yields the current worker secret. The model
+// store uses it so a download always carries the secret from the latest
+// identity, including after re-registration.
+func (c *Client) TokenFunc() func() string {
+	return func() string {
+		id, ok := c.identity()
+		if !ok {
+			return ""
+		}
+		return id.Secret
+	}
 }
 
 // latestSnapshot returns the snapshot a heartbeat should be built from. It
@@ -276,7 +310,7 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 				RAMTotalBytes:     snap.RAMTotalBytes,
 				RAMAvailableBytes: snap.RAMAvailableBytes,
 				ActiveTasks:       0,
-				LoadedModels:      []string{},
+				LoadedModels:      c.currentModels(),
 			}
 
 			resp, err := c.sendHeartbeat(ctx, hb)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -23,12 +24,13 @@ import (
 
 // Server holds the dependencies for coordinator HTTP handlers.
 type Server struct {
-	reg     *registry.Registry
-	tokens  *TokenStore
-	admin   *AdminAuth
-	models  *ModelService
-	gateway *Gateway
-	log     *slog.Logger
+	reg       *registry.Registry
+	tokens    *TokenStore
+	admin     *AdminAuth
+	models    *ModelService
+	gateway   *Gateway
+	publicURL string
+	log       *slog.Logger
 }
 
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
@@ -50,10 +52,23 @@ func NewHandlerWithModels(reg *registry.Registry, tokens *TokenStore, admin *Adm
 	return NewHandlerWithGateway(reg, tokens, admin, models, NewGateway(nil))
 }
 
+// Option customises the coordinator handler.
+type Option func(*Server)
+
+// WithPublicURL sets the coordinator base URL embedded in load_model commands.
+// When empty, the handler derives it from the incoming admin request, which is
+// correct for direct calls but not when the dashboard is proxied; production
+// deployments behind a proxy should set it.
+func WithPublicURL(u string) Option {
+	return func(s *Server) {
+		s.publicURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	}
+}
+
 // NewHandlerWithGateway is NewHandlerWithModels with an explicit command
 // gateway. Callers that need to push commands to workers (and tests) keep the
 // gateway pointer; production uses the convenience constructors above.
-func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService, gateway *Gateway) http.Handler {
+func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService, gateway *Gateway, opts ...Option) http.Handler {
 	if gateway == nil {
 		gateway = NewGateway(nil)
 	}
@@ -65,11 +80,17 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *Ad
 		gateway: gateway,
 		log:     slog.Default(),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
 	mux := http.NewServeMux()
 	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("GET /v1/workers/{id}/connect", s.requireWorker(s.handleConnect))
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
+	// Loading a model on a worker is an admin action: it changes what the
+	// worker serves and consumes its RAM.
+	mux.HandleFunc("POST /v1/workers/{id}/models", s.requireAdmin(s.handleLoadModelOnWorker))
 	mux.HandleFunc("POST /v1/admin/login", s.handleAdminLogin)
 	// The worker list and join-token creation are admin-only.
 	mux.HandleFunc("GET /v1/workers", s.requireAdmin(s.handleListWorkers))
@@ -419,6 +440,143 @@ func (s *Server) handleAddModel(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(mod); err != nil {
 		s.log.Error("encode model response failed", "err", err)
 	}
+}
+
+// modelRAMReserve is headroom the coordinator keeps free on a worker when
+// deciding whether a model fits. The full allocatable-RAM calculation is
+// deferred to Phase 4; a flat reserve avoids packing a worker to the last byte.
+const modelRAMReserve = uint64(512 << 20) // 512 MiB
+
+type loadModelOnWorkerRequest struct {
+	Name string `json:"name"`
+}
+
+type loadModelOnWorkerResponse struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// handleLoadModelOnWorker sends load_model to a worker over the command
+// channel. It is wrapped by requireAdmin. A worker that is not online, a model
+// that does not exist, a model that does not fit in the worker's free RAM, and
+// a worker without a command channel are all refused before any message is
+// sent. A successful send returns 202 with the model in the loading state.
+func (s *Server) handleLoadModelOnWorker(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req loadModelOnWorkerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		http.Error(w, "model name is required", http.StatusBadRequest)
+		return
+	}
+
+	view, err := s.reg.Get(id)
+	if errors.Is(err, registry.ErrUnknownWorker) {
+		http.Error(w, "unknown worker", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.log.Error("get worker failed", "worker", id, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if view.Status != "online" {
+		http.Error(w, fmt.Sprintf("worker is %s; a model can only be loaded on an online worker", view.Status), http.StatusConflict)
+		return
+	}
+
+	mod, err := s.models.Get(r.Context(), name)
+	if errors.Is(err, store.ErrModelNotFound) {
+		http.Error(w, "model not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.log.Error("get model failed", "model", name, "err", err)
+		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	if !modelFits(view.Last.RAMAvailableBytes, mod.MinRAMBytes) {
+		http.Error(w, fmt.Sprintf("not enough RAM: %s needs %s plus a %s reserve, worker has %s available",
+			mod.Name, mib(mod.MinRAMBytes), mib(int64(modelRAMReserve)), mib(int64(view.Last.RAMAvailableBytes))),
+			http.StatusConflict)
+		return
+	}
+
+	env := api.Envelope{
+		Type: api.MessageLoadModel,
+		LoadModel: &api.LoadModel{
+			Name:   mod.Name,
+			URL:    s.modelDownloadURL(r, mod.Name),
+			SHA256: mod.SHA256,
+			Size:   mod.SizeBytes,
+		},
+	}
+	if err := s.gateway.Send(id, env); err != nil {
+		if errors.Is(err, ErrNotConnected) {
+			http.Error(w, "worker command channel is not connected", http.StatusConflict)
+			return
+		}
+		s.log.Error("send load_model failed", "worker", id, "model", mod.Name, "err", err)
+		http.Error(w, "could not reach worker", http.StatusInternalServerError)
+		return
+	}
+
+	// Show progress immediately; the agent follows up with its own model_state.
+	if err := s.reg.SetModelState(id, api.ModelState{Name: mod.Name, State: api.ModelStateLoading}); err != nil {
+		s.log.Warn("record model state failed", "worker", id, "err", err)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	if err := json.NewEncoder(w).Encode(loadModelOnWorkerResponse{Name: mod.Name, State: api.ModelStateLoading}); err != nil {
+		s.log.Error("encode load model response failed", "err", err)
+	}
+}
+
+// modelFits reports whether available RAM, minus the reserve, covers required.
+func modelFits(available uint64, required int64) bool {
+	need := uint64(0)
+	if required > 0 {
+		need = uint64(required)
+	}
+	if available <= modelRAMReserve {
+		return need == 0
+	}
+	return available-modelRAMReserve >= need
+}
+
+// modelDownloadURL builds the absolute URL the agent downloads from. publicURL
+// is used when configured; otherwise the admin request's host is a reasonable
+// guess for a direct (non-proxied) deployment.
+func (s *Server) modelDownloadURL(r *http.Request, name string) string {
+	base := s.publicURL
+	if base == "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	return base + "/v1/models/" + url.PathEscape(name) + "/download"
+}
+
+func mib(n int64) string {
+	if n < 0 {
+		return "0 MiB"
+	}
+	return fmt.Sprintf("%d MiB", n/(1<<20))
 }
 
 // handleListModels returns all registered models as JSON, never null.

@@ -435,3 +435,33 @@ func TestClientHeartbeatClampsRAMAvailableToTotal(t *testing.T) {
 		t.Errorf("heartbeat RAMAvailableBytes = %d, want clamped RAMTotalBytes = %d", hbs[0].RAMAvailableBytes, hbs[0].RAMTotalBytes)
 	}
 }
+
+func TestClientHeartbeatReportsLoadedModels(t *testing.T) {
+	fc := newFakeCoord(func(n int) int { return http.StatusOK })
+	srv := httptest.NewServer(fc.handler())
+	defer srv.Close()
+
+	dir := t.TempDir()
+	c := NewClient(srv.URL, dir, newTestLogger())
+	c.SetHeartbeatInterval(10 * time.Millisecond)
+	c.SetLoadedModels(func() []string { return []string{"tiny"} })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx, "tok", testSpecs()); close(done) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(fc.hbsCopy()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	hbs := fc.hbsCopy()
+	if len(hbs) == 0 {
+		t.Fatal("no heartbeat was captured")
+	}
+	if got := hbs[0].LoadedModels; len(got) != 1 || got[0] != "tiny" {
+		t.Errorf("LoadedModels = %v, want [tiny]", got)
+	}
+}
