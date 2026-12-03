@@ -28,4 +28,9 @@ type Store interface {
 
 	CreateToken(ctx context.Context, hash []byte, expires time.Time, maxUses int, labels map[string]string) error
 	ConsumeToken(ctx context.Context, hash []byte) (labels map[string]string, err error)
+
+	CreateTask(ctx context.Context, t Task) error
+	SetTaskStatus(ctx context.Context, id, from, to string) error
+	FailTasksOfWorker(ctx context.Context, workerID, reason string) error
+	ListRunning(ctx context.Context) ([]Task, error)
 }

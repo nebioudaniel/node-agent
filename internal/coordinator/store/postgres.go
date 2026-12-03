@@ -287,3 +287,70 @@ func nullableTime(t time.Time) *time.Time {
 	}
 	return &t
 }
+
+func (p *Postgres) CreateTask(ctx context.Context, t Task) error {
+	_, err := p.pool.Exec(ctx, `INSERT INTO tasks (id,user_id,model,status,worker_id,created_at,started_at,finished_at,error,prompt_tokens,completion_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		t.ID, t.UserID, t.Model, t.Status, nilIfEmpty(t.WorkerID), t.CreatedAt, t.StartedAt, t.FinishedAt, nilIfEmptyStr(t.Error), t.PromptTokens, t.CompletionTokens)
+	return err
+}
+
+func (p *Postgres) SetTaskStatus(ctx context.Context, id, from, to string) error {
+	if !CanTransition(from, to) {
+		return ErrTaskConflict
+	}
+	tag, err := p.pool.Exec(ctx, `UPDATE tasks SET status=$1 WHERE id=$2 AND status=$3`, to, id, from)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrTaskConflict
+	}
+	return nil
+}
+
+func (p *Postgres) FailTasksOfWorker(ctx context.Context, workerID, reason string) error {
+	_, err := p.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$1, finished_at=now() WHERE worker_id=$2 AND status IN ('assigned','running')`, reason, workerID)
+	return err
+}
+
+func (p *Postgres) ListRunning(ctx context.Context) ([]Task, error) {
+	rows, err := p.pool.Query(ctx, `SELECT id,user_id,model,status,worker_id,created_at,started_at,finished_at,error,prompt_tokens,completion_tokens FROM tasks WHERE status IN ('running','assigned')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		var t Task
+		var uid *int64
+		var wid, errStr *string
+		var started, finished *time.Time
+		if err := rows.Scan(&t.ID, &uid, &t.Model, &t.Status, &wid, &t.CreatedAt, &started, &finished, &errStr, &t.PromptTokens, &t.CompletionTokens); err != nil {
+			return nil, err
+		}
+		t.UserID = uid
+		if wid != nil {
+			t.WorkerID = *wid
+		}
+		t.StartedAt = started
+		t.FinishedAt = finished
+		if errStr != nil {
+			t.Error = *errStr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func nilIfEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+func nilIfEmptyStr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
