@@ -20,6 +20,11 @@ import (
 
 func main() {
 	addr := flag.String("addr", ":9090", "address to listen on")
+	defaultModelsDir := os.Getenv("TC_MODELS_DIR")
+	if defaultModelsDir == "" {
+		defaultModelsDir = "./models"
+	}
+	modelsDir := flag.String("models-dir", defaultModelsDir, "directory containing model files")
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	flag.Parse()
@@ -29,6 +34,7 @@ func main() {
 
 	reg := registry.New(nil)
 	tokens := coordinator.NewTokenStore(nil)
+	var modelStore store.ModelStore
 	var pool *pgxpool.Pool
 
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
@@ -57,6 +63,7 @@ func main() {
 		pg := store.NewPostgres(pool)
 		reg = registry.NewWithStore(nil, pg)
 		tokens = coordinator.NewTokenStoreWithPersister(nil, pg)
+		modelStore = pg
 
 		loaded, err := pg.LoadWorkers(ctx)
 		if err != nil {
@@ -69,6 +76,7 @@ func main() {
 		}
 		slog.Info("loaded persisted workers", "count", len(loaded))
 	} else {
+		modelStore = store.NewMemoryModelStore()
 		slog.Warn("DATABASE_URL is not set; using in-memory storage")
 	}
 
@@ -83,7 +91,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: coordinator.NewHandler(reg, tokens, admin),
+		Handler: coordinator.NewHandlerWithModels(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir)),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.

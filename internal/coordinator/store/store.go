@@ -17,8 +17,11 @@ import (
 var ErrTokenInvalid = errors.New("invalid join token")
 
 // Store is the durable storage contract. It is a boundary: registry and token
-// logic must not import pgx or contain SQL.
+// logic must not import pgx or contain SQL. Model metadata is part of the same
+// contract; the in-memory fallback implements only ModelStore.
 type Store interface {
+	ModelStore
+
 	SaveWorker(ctx context.Context, worker registry.Worker) error
 	LoadWorkers(ctx context.Context) ([]registry.Worker, error)
 	TouchLastSeen(ctx context.Context, seen map[string]time.Time) error

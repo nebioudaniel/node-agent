@@ -41,7 +41,7 @@ func testStore(t *testing.T) (*Postgres, *pgxpool.Pool, context.Context) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, "TRUNCATE workers, join_tokens RESTART IDENTITY"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE workers, join_tokens, models RESTART IDENTITY"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return NewPostgres(pool), pool, ctx
@@ -252,5 +252,54 @@ func TestPostgresStoresNoPlainSecrets(t *testing.T) {
 	}
 	if !bytes.Equal(storedToken, tokenHash[:]) {
 		t.Fatal("join_tokens.token_hash does not match the SHA-256 of the token")
+	}
+}
+
+func TestPostgresModels(t *testing.T) {
+	pg, _, ctx := testStore(t)
+
+	if _, err := pg.GetModel(ctx, "missing"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("GetModel(missing) error = %v, want ErrModelNotFound", err)
+	}
+
+	m := Model{
+		Name:        "tiny",
+		File:        "tiny.gguf",
+		SHA256:      "deadbeef",
+		SizeBytes:   1000,
+		MinRAMBytes: 1 << 30,
+		Context:     4096,
+	}
+	if err := pg.AddModel(ctx, m); err != nil {
+		t.Fatalf("AddModel: %v", err)
+	}
+
+	got, err := pg.GetModel(ctx, "tiny")
+	if err != nil {
+		t.Fatalf("GetModel: %v", err)
+	}
+	if got != m {
+		t.Fatalf("GetModel = %+v, want %+v", got, m)
+	}
+
+	// Upsert by name.
+	m.SizeBytes = 2000
+	if err := pg.AddModel(ctx, m); err != nil {
+		t.Fatalf("AddModel upsert: %v", err)
+	}
+	got, err = pg.GetModel(ctx, "tiny")
+	if err != nil {
+		t.Fatalf("GetModel after upsert: %v", err)
+	}
+	if got.SizeBytes != 2000 {
+		t.Errorf("after upsert size = %d, want 2000", got.SizeBytes)
+	}
+
+	list, err := pg.ListModels(ctx)
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "tiny" {
+		t.Fatalf("ListModels = %+v, want one tiny model", list)
 	}
 }

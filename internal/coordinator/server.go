@@ -9,11 +9,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"node-agent/internal/api"
 	"node-agent/internal/coordinator/registry"
+	"node-agent/internal/coordinator/store"
 )
 
 // Server holds the dependencies for coordinator HTTP handlers.
@@ -21,18 +23,31 @@ type Server struct {
 	reg    *registry.Registry
 	tokens *TokenStore
 	admin  *AdminAuth
+	models *ModelService
 	log    *slog.Logger
 }
 
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
-// admin login, worker list, and join-token routes. The registry, token store,
-// and admin auth are injected so they can be shared and tested independently.
-// An AdminAuth built from an empty password refuses every admin login.
+// admin login, worker list, join-token, and model routes. The registry, token
+// store, and admin auth are injected so they can be shared and tested
+// independently. An AdminAuth built from an empty password refuses every admin
+// login.
+//
+// It uses an in-memory model store and "./models" so callers that do not care
+// about models (mostly tests) need no extra setup. Production callers should
+// use NewHandlerWithModels.
 func NewHandler(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth) http.Handler {
+	return NewHandlerWithModels(reg, tokens, admin,
+		NewModelService(store.NewMemoryModelStore(), "./models"))
+}
+
+// NewHandlerWithModels is NewHandler with an explicit model service.
+func NewHandlerWithModels(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService) http.Handler {
 	s := &Server{
 		reg:    reg,
 		tokens: tokens,
 		admin:  admin,
+		models: models,
 		log:    slog.Default(),
 	}
 	mux := http.NewServeMux()
@@ -43,6 +58,11 @@ func NewHandler(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth) ht
 	// The worker list and join-token creation are admin-only.
 	mux.HandleFunc("GET /v1/workers", s.requireAdmin(s.handleListWorkers))
 	mux.HandleFunc("POST /v1/join-tokens", s.requireAdmin(s.handleCreateJoinToken))
+	// Model registration is admin-only. Listing accepts an admin session or a
+	// worker secret. Downloads accept a worker secret only.
+	mux.HandleFunc("POST /v1/models", s.requireAdmin(s.handleAddModel))
+	mux.HandleFunc("GET /v1/models", s.requireAdminOrWorker(s.handleListModels))
+	mux.HandleFunc("GET /v1/models/{name}/download", s.requireWorkerSecret(s.handleDownloadModel))
 	return mux
 }
 
@@ -121,6 +141,41 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(adminSessionCookie)
 		if err != nil || s.admin == nil || !s.admin.ValidSession(cookie.Value) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requireAdminOrWorker accepts either a valid admin session cookie or a worker
+// Bearer secret. It is used for endpoints that both operators and agents read.
+func (s *Server) requireAdminOrWorker(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if cookie, err := r.Cookie(adminSessionCookie); err == nil && s.admin != nil && s.admin.ValidSession(cookie.Value) {
+			next(w, r)
+			return
+		}
+		if secret, ok := bearerToken(r.Header.Get("Authorization")); ok {
+			if _, found := s.reg.FindBySecret(secret); found {
+				next(w, r)
+				return
+			}
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}
+}
+
+// requireWorkerSecret accepts only a worker Bearer secret. It is used for model
+// downloads, which agents perform without an admin session.
+func (s *Server) requireWorkerSecret(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		secret, ok := bearerToken(r.Header.Get("Authorization"))
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if _, found := s.reg.FindBySecret(secret); !found {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -236,6 +291,107 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(workers); err != nil {
 		s.log.Error("encode worker list failed", "err", err)
 	}
+}
+
+type addModelRequest struct {
+	Name        string `json:"name"`
+	File        string `json:"file"`
+	SHA256      string `json:"sha256"`
+	SizeBytes   int64  `json:"size_bytes"`
+	MinRAMBytes int64  `json:"min_ram_bytes"`
+	Context     int    `json:"context"`
+}
+
+// handleAddModel registers model metadata. It is wrapped by requireAdmin. The
+// handler verifies the file exists in the models directory with the declared
+// size before storing anything. Path traversal is rejected as 400.
+func (s *Server) handleAddModel(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var req addModelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	mod, err := s.models.Add(r.Context(), store.Model{
+		Name:        req.Name,
+		File:        req.File,
+		SHA256:      req.SHA256,
+		SizeBytes:   req.SizeBytes,
+		MinRAMBytes: req.MinRAMBytes,
+		Context:     req.Context,
+	})
+	if err != nil {
+		if errors.Is(err, ErrInvalidModel) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.log.Error("add model failed", "err", err)
+		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	if err := json.NewEncoder(w).Encode(mod); err != nil {
+		s.log.Error("encode model response failed", "err", err)
+	}
+}
+
+// handleListModels returns all registered models as JSON, never null.
+func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
+	models, err := s.models.List(r.Context())
+	if err != nil {
+		s.log.Error("list models failed", "err", err)
+		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		return
+	}
+	if models == nil {
+		models = []store.Model{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(models); err != nil {
+		s.log.Error("encode model list failed", "err", err)
+	}
+}
+
+// handleDownloadModel serves a model file with http.ServeContent, so Range
+// requests and HEAD work. Unknown model -> 404. A registered model whose file
+// disappeared from disk is also 404.
+func (s *Server) handleDownloadModel(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	mod, err := s.models.Get(r.Context(), name)
+	if errors.Is(err, store.ErrModelNotFound) {
+		http.Error(w, "model not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.log.Error("get model failed", "err", err)
+		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	f, info, err := s.models.Open(mod)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "model file not found", http.StatusNotFound)
+			return
+		}
+		s.log.Error("open model file failed", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 type createJoinTokenRequest struct {
