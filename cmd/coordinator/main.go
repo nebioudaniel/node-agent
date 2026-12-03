@@ -89,9 +89,10 @@ func main() {
 	}
 	admin := coordinator.NewAdminAuth(nil, adminPassword)
 
+	gateway := coordinator.NewGateway(slog.Default())
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: coordinator.NewHandlerWithModels(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir)),
+		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir), gateway),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.
@@ -122,6 +123,9 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("shutdown error", "err", err)
 	}
+	// WebSocket connections are hijacked, so Server.Shutdown does not touch
+	// them. Close them explicitly so agents reconnect to the new process.
+	gateway.CloseAll()
 
 	// Final flush, then close the pool.
 	stopFlush()
