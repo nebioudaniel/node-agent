@@ -212,6 +212,64 @@ func (p *Postgres) ConsumeToken(ctx context.Context, hash []byte) (map[string]st
 	return labels, nil
 }
 
+// AddModel inserts or replaces model metadata by name.
+func (p *Postgres) AddModel(ctx context.Context, m Model) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO models (name, file, sha256, size_bytes, min_ram_bytes, context)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (name) DO UPDATE SET
+			file = EXCLUDED.file,
+			sha256 = EXCLUDED.sha256,
+			size_bytes = EXCLUDED.size_bytes,
+			min_ram_bytes = EXCLUDED.min_ram_bytes,
+			context = EXCLUDED.context`,
+		m.Name, m.File, m.SHA256, m.SizeBytes, m.MinRAMBytes, m.Context)
+	if err != nil {
+		return fmt.Errorf("add model: %w", err)
+	}
+	return nil
+}
+
+// GetModel returns the model with the given name, or ErrModelNotFound.
+func (p *Postgres) GetModel(ctx context.Context, name string) (Model, error) {
+	var m Model
+	err := p.pool.QueryRow(ctx, `
+		SELECT name, file, sha256, size_bytes, min_ram_bytes, context
+		FROM models WHERE name = $1`, name).
+		Scan(&m.Name, &m.File, &m.SHA256, &m.SizeBytes, &m.MinRAMBytes, &m.Context)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Model{}, ErrModelNotFound
+	}
+	if err != nil {
+		return Model{}, fmt.Errorf("get model: %w", err)
+	}
+	return m, nil
+}
+
+// ListModels returns all models sorted by name, never nil.
+func (p *Postgres) ListModels(ctx context.Context) ([]Model, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT name, file, sha256, size_bytes, min_ram_bytes, context
+		FROM models ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("list models: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Model, 0)
+	for rows.Next() {
+		var m Model
+		if err := rows.Scan(&m.Name, &m.File, &m.SHA256, &m.SizeBytes, &m.MinRAMBytes, &m.Context); err != nil {
+			return nil, fmt.Errorf("scan model: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list models: %w", err)
+	}
+	return out, nil
+}
+
 func marshalLabels(labels map[string]string) ([]byte, error) {
 	if labels == nil {
 		return []byte("{}"), nil
