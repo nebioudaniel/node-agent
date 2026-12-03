@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"node-agent/internal/api"
 	"node-agent/internal/coordinator/registry"
 	"node-agent/internal/coordinator/store"
@@ -20,11 +23,12 @@ import (
 
 // Server holds the dependencies for coordinator HTTP handlers.
 type Server struct {
-	reg    *registry.Registry
-	tokens *TokenStore
-	admin  *AdminAuth
-	models *ModelService
-	log    *slog.Logger
+	reg     *registry.Registry
+	tokens  *TokenStore
+	admin   *AdminAuth
+	models  *ModelService
+	gateway *Gateway
+	log     *slog.Logger
 }
 
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
@@ -43,16 +47,28 @@ func NewHandler(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth) ht
 
 // NewHandlerWithModels is NewHandler with an explicit model service.
 func NewHandlerWithModels(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService) http.Handler {
+	return NewHandlerWithGateway(reg, tokens, admin, models, NewGateway(nil))
+}
+
+// NewHandlerWithGateway is NewHandlerWithModels with an explicit command
+// gateway. Callers that need to push commands to workers (and tests) keep the
+// gateway pointer; production uses the convenience constructors above.
+func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService, gateway *Gateway) http.Handler {
+	if gateway == nil {
+		gateway = NewGateway(nil)
+	}
 	s := &Server{
-		reg:    reg,
-		tokens: tokens,
-		admin:  admin,
-		models: models,
-		log:    slog.Default(),
+		reg:     reg,
+		tokens:  tokens,
+		admin:   admin,
+		models:  models,
+		gateway: gateway,
+		log:     slog.Default(),
 	}
 	mux := http.NewServeMux()
 	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
+	mux.HandleFunc("GET /v1/workers/{id}/connect", s.requireWorker(s.handleConnect))
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
 	mux.HandleFunc("POST /v1/admin/login", s.handleAdminLogin)
 	// The worker list and join-token creation are admin-only.
@@ -280,6 +296,67 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		s.log.Error("encode heartbeat response failed", "err", err)
+	}
+}
+
+// handleConnect upgrades GET /v1/workers/{id}/connect to a WebSocket command
+// channel. Authentication (404 before 401) is handled by requireWorker before
+// this function runs. The gateway owns all writes; this loop only reads.
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		s.log.Warn("worker command upgrade failed", "worker", id, "err", err)
+		return
+	}
+	conn.SetReadLimit(gatewayReadLimit)
+
+	s.gateway.Attach(id, conn)
+	defer s.gateway.Detach(id, conn)
+
+	s.log.Info("worker command channel connected", "worker", id)
+	defer s.log.Info("worker command channel disconnected", "worker", id)
+
+	ctx := r.Context()
+	for {
+		readCtx, cancel := context.WithTimeout(ctx, gatewayReadWait)
+		typ, data, err := conn.Read(readCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				s.log.Info("worker command channel closed", "worker", id, "err", err)
+			}
+			return
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+
+		var env api.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			s.log.Warn("invalid worker message", "worker", id, "err", err)
+			continue
+		}
+
+		switch env.Type {
+		case api.MessagePong:
+			s.gateway.MarkPong(id)
+		case api.MessageGoingAway:
+			s.log.Info("worker going away", "worker", id)
+		case api.MessageModelState:
+			if env.ModelState == nil {
+				s.log.Warn("model_state message without payload", "worker", id)
+				continue
+			}
+			if err := s.reg.SetModelState(id, *env.ModelState); err != nil {
+				s.log.Warn("store model state failed", "worker", id, "err", err)
+			}
+		default:
+			s.log.Warn("unknown worker message ignored", "worker", id, "type", env.Type)
+		}
 	}
 }
 

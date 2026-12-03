@@ -122,6 +122,13 @@ func run() int {
 			defer wg.Done()
 			client.Run(ctx, *token, s)
 		}()
+
+		commands := agent.NewCommandHandler(*coordinator, slog.Default())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client.RunCommands(ctx, commands)
+		}()
 	}
 
 	exitCode := 0

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"sync"
 	"time"
 
 	"node-agent/internal/api"
@@ -28,11 +29,30 @@ var (
 type Client struct {
 	base              string
 	http              *http.Client // 5s timeout
+	idMu              sync.RWMutex
 	id                *Identity
 	dir               string
 	log               *slog.Logger
 	heartbeatInterval time.Duration // unexported; tests may set (default 5s)
 	sampler           Sampler       // nil -> placeholder metrics in heartbeats
+}
+
+// identity returns a copy of the current worker identity. The command channel
+// and the heartbeat loop run in separate goroutines, so both read it through
+// the mutex.
+func (c *Client) identity() (Identity, bool) {
+	c.idMu.RLock()
+	defer c.idMu.RUnlock()
+	if c.id == nil {
+		return Identity{}, false
+	}
+	return *c.id, true
+}
+
+func (c *Client) setIdentity(id *Identity) {
+	c.idMu.Lock()
+	c.id = id
+	c.idMu.Unlock()
 }
 
 // Sampler provides the latest resource usage snapshot that goes into a
@@ -121,8 +141,9 @@ func (c *Client) Register(ctx context.Context, token string, s specs.Specs) erro
 		return err
 	}
 
-	c.id = &Identity{WorkerID: rr.WorkerID, Secret: rr.Secret}
-	if err := SaveIdentity(c.dir, *c.id); err != nil {
+	c.setIdentity(&Identity{WorkerID: rr.WorkerID, Secret: rr.Secret})
+	id, _ := c.identity()
+	if err := SaveIdentity(c.dir, id); err != nil {
 		return err
 	}
 	return nil
@@ -130,7 +151,8 @@ func (c *Client) Register(ctx context.Context, token string, s specs.Specs) erro
 
 // sendHeartbeat sends one heartbeat and returns the coordinator's response.
 func (c *Client) sendHeartbeat(ctx context.Context, hb api.Heartbeat) (api.HeartbeatResponse, error) {
-	if c.id == nil {
+	id, ok := c.identity()
+	if !ok {
 		return api.HeartbeatResponse{}, errors.New("no identity")
 	}
 
@@ -138,12 +160,12 @@ func (c *Client) sendHeartbeat(ctx context.Context, hb api.Heartbeat) (api.Heart
 	if err != nil {
 		return api.HeartbeatResponse{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/workers/"+c.id.WorkerID+"/heartbeat", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/workers/"+id.WorkerID+"/heartbeat", bytes.NewReader(b))
 	if err != nil {
 		return api.HeartbeatResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.id.Secret)
+	req.Header.Set("Authorization", "Bearer "+id.Secret)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -178,10 +200,10 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 		}
 
 		// Ensure we have an identity.
-		if c.id == nil {
+		if _, ok := c.identity(); !ok {
 			id, err := LoadIdentity(c.dir)
 			if err == nil {
-				c.id = id
+				c.setIdentity(id)
 				continue
 			}
 			if err != nil && !errors.Is(err, ErrNoIdentity) {
@@ -190,7 +212,10 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 
 			// Register with backoff until success or ctx done.
 			attempt := 0
-			for c.id == nil {
+			for {
+				if _, ok := c.identity(); ok {
+					break
+				}
 				if ctx.Err() != nil {
 					return
 				}
@@ -241,8 +266,9 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 
 			seq++
 			snap := c.latestSnapshot(s)
+			id, _ := c.identity()
 			hb := api.Heartbeat{
-				WorkerID:          c.id.WorkerID,
+				WorkerID:          id.WorkerID,
 				Seq:               seq,
 				SentAt:            time.Now(),
 				AgentVersion:      "",
@@ -269,7 +295,7 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 
 			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrUnknownWorker) {
 				c.log.Warn("heartbeat auth failed", "err", err)
-				c.id = nil
+				c.setIdentity(nil)
 				_ = DeleteIdentity(c.dir)
 				break heartbeatLoop
 			}

@@ -38,6 +38,9 @@ type Worker struct {
 	SecretHash    [32]byte          `json:"secret_hash"`
 	LastSeen      time.Time         `json:"last_seen"`
 	Last          api.Heartbeat     `json:"last"`
+	// ModelState is the latest model_state reported over the command
+	// channel. It is nil until the worker reports one.
+	ModelState *api.ModelState `json:"model_state,omitempty"`
 }
 
 // View is what leaves the registry: same fields as Worker, but SecretHash is
@@ -55,6 +58,7 @@ type View struct {
 	Labels        map[string]string `json:"labels"`
 	LastSeen      time.Time         `json:"last_seen"`
 	Last          api.Heartbeat     `json:"last"`
+	ModelState    *api.ModelState   `json:"model_state,omitempty"`
 	Status        string            `json:"status"`
 }
 
@@ -139,6 +143,22 @@ func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
 	w.LastSeen = now
 	w.Last = hb
 	r.dirty[id] = now
+}
+
+// SetModelState stores the latest model lifecycle report for id. It returns
+// ErrUnknownWorker if the worker is not registered. The value is copied so a
+// caller cannot mutate the registry through the pointer it passed in.
+func (r *Registry) SetModelState(id string, state api.ModelState) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	w, ok := r.workers[id]
+	if !ok {
+		return ErrUnknownWorker
+	}
+	cp := state
+	w.ModelState = &cp
+	return nil
 }
 
 // CheckSecret returns true if id exists and the sha256 of secret matches the
@@ -259,6 +279,12 @@ func (r *Registry) toView(w *Worker) *View {
 	last := w.Last
 	last.LoadedModels = loaded
 
+	var modelState *api.ModelState
+	if w.ModelState != nil {
+		cp := *w.ModelState
+		modelState = &cp
+	}
+
 	return &View{
 		ID:            w.ID,
 		Hostname:      w.Hostname,
@@ -270,6 +296,7 @@ func (r *Registry) toView(w *Worker) *View {
 		Labels:        labels,
 		LastSeen:      w.LastSeen,
 		Last:          last,
+		ModelState:    modelState,
 		Status:        StatusFor(w.LastSeen, r.now()),
 	}
 }
