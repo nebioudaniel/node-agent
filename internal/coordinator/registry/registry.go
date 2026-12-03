@@ -24,7 +24,8 @@ type Persister interface {
 var ErrUnknownWorker = errors.New("unknown worker")
 
 // Worker is the stored record. It includes SecretHash (never the plain
-// secret) and the full last heartbeat.
+// secret) and the full last heartbeat. Status is not stored: it is derived
+// from LastSeen on every read.
 type Worker struct {
 	ID            string            `json:"id"`
 	Hostname      string            `json:"hostname"`
@@ -37,7 +38,6 @@ type Worker struct {
 	SecretHash    [32]byte          `json:"secret_hash"`
 	LastSeen      time.Time         `json:"last_seen"`
 	Last          api.Heartbeat     `json:"last"`
-	Status        string            `json:"status"`
 }
 
 // View is what leaves the registry: same fields as Worker, but SecretHash is
@@ -138,7 +138,6 @@ func (r *Registry) RecordHeartbeat(id string, hb api.Heartbeat) {
 	w.RAMTotalBytes = hb.RAMTotalBytes
 	w.LastSeen = now
 	w.Last = hb
-	w.Status = StatusFor(now, now)
 	r.dirty[id] = now
 }
 
@@ -210,7 +209,6 @@ func (r *Registry) RegisterContext(ctx context.Context, id, hostname, os, arch s
 		Labels:        copyLabels(labels),
 		SecretHash:    secretHash,
 		LastSeen:      time.Time{}, // zero: no heartbeat yet -> "pending"
-		Status:        "pending",
 	}
 
 	if r.persist != nil {

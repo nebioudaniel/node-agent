@@ -58,8 +58,8 @@ func (p *Postgres) SaveWorker(ctx context.Context, worker registry.Worker) error
 	_, err = p.pool.Exec(ctx, `
 		INSERT INTO workers (
 			id, hostname, os, arch, cpu_model, cpu_cores, ram_total_bytes,
-			labels, secret_hash, status, last_seen_at, agent_version
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			labels, secret_hash, last_seen_at, agent_version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT (id) DO UPDATE SET
 			hostname = EXCLUDED.hostname,
 			os = EXCLUDED.os,
@@ -69,7 +69,6 @@ func (p *Postgres) SaveWorker(ctx context.Context, worker registry.Worker) error
 			ram_total_bytes = EXCLUDED.ram_total_bytes,
 			labels = EXCLUDED.labels,
 			secret_hash = EXCLUDED.secret_hash,
-			status = EXCLUDED.status,
 			last_seen_at = EXCLUDED.last_seen_at,
 			agent_version = EXCLUDED.agent_version`,
 		worker.ID,
@@ -81,7 +80,6 @@ func (p *Postgres) SaveWorker(ctx context.Context, worker registry.Worker) error
 		int64(worker.RAMTotalBytes),
 		labels,
 		worker.SecretHash[:],
-		worker.Status,
 		lastSeen,
 		worker.Last.AgentVersion,
 	)
@@ -97,7 +95,7 @@ func (p *Postgres) LoadWorkers(ctx context.Context) ([]registry.Worker, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, hostname, os, arch,
 		       COALESCE(cpu_model, ''), COALESCE(cpu_cores, 0),
-		       ram_total_bytes, labels, secret_hash, status,
+		       ram_total_bytes, labels, secret_hash,
 		       last_seen_at, COALESCE(agent_version, '')
 		FROM workers
 		ORDER BY id`)
@@ -118,7 +116,7 @@ func (p *Postgres) LoadWorkers(ctx context.Context) ([]registry.Worker, error) {
 		if err := rows.Scan(
 			&w.ID, &w.Hostname, &w.OS, &w.Arch,
 			&w.CPUModel, &w.CPUCores,
-			&ramTotal, &labelsJSON, &secretBytes, &w.Status,
+			&ramTotal, &labelsJSON, &secretBytes,
 			&lastSeen, &w.Last.AgentVersion,
 		); err != nil {
 			return nil, fmt.Errorf("scan worker: %w", err)

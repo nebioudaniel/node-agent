@@ -61,7 +61,6 @@ func TestPostgresSaveLoadAndTouchLastSeen(t *testing.T) {
 		RAMTotalBytes: 8_000_000_000,
 		Labels:        map[string]string{"pool": "gpu"},
 		SecretHash:    secretHash,
-		Status:        "pending",
 	}
 	if err := pg.SaveWorker(ctx, w); err != nil {
 		t.Fatalf("SaveWorker: %v", err)
@@ -224,7 +223,6 @@ func TestPostgresStoresNoPlainSecrets(t *testing.T) {
 		Arch:          "test",
 		RAMTotalBytes: 1,
 		SecretHash:    workerHash,
-		Status:        "pending",
 	}); err != nil {
 		t.Fatalf("SaveWorker: %v", err)
 	}
