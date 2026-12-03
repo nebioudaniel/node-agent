@@ -27,6 +27,7 @@ This directory contains educational explanations for each implementation task in
 | `task-019` | Agent model store (resume + checksum) | Step 3.2 | [task-019-agent-model-store.md](./task-019-agent-model-store.md) |
 | `task-020` | Runtime supervisor (llama-server) | Step 3.3 | [task-020-supervisor.md](./task-020-supervisor.md) |
 | `task-021` | WebSocket command channel | Step 3.4 | [task-021-websocket-commands.md](./task-021-websocket-commands.md) |
+| `task-022` | Load a model end to end | Step 3.5 | [task-022-load-model.md](./task-022-load-model.md) |
 
 ## Conventions
 

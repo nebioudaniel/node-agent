@@ -25,6 +25,7 @@ func main() {
 		defaultModelsDir = "./models"
 	}
 	modelsDir := flag.String("models-dir", defaultModelsDir, "directory containing model files")
+	publicURL := flag.String("public-url", os.Getenv("TC_PUBLIC_URL"), "base URL agents use to reach this coordinator, embedded in load_model commands (env TC_PUBLIC_URL)")
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	flag.Parse()
@@ -92,7 +93,7 @@ func main() {
 	gateway := coordinator.NewGateway(slog.Default())
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir), gateway),
+		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir), gateway, coordinator.WithPublicURL(*publicURL)),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.

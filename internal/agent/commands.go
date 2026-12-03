@@ -7,10 +7,36 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	goruntime "runtime"
 	"strings"
 	"sync"
+	"time"
 
+	"node-agent/internal/agent/runtime"
 	"node-agent/internal/api"
+)
+
+// ModelStore obtains and verifies a model file. *runtime.Store implements it;
+// tests substitute a fake so no download happens.
+type ModelStore interface {
+	EnsureURL(ctx context.Context, m runtime.ModelInfo, rawURL string) (string, error)
+}
+
+// Supervisor owns the llama-server process. *runtime.Supervisor implements it;
+// tests substitute a fake so no binary is needed.
+type Supervisor interface {
+	Start(ctx context.Context, modelPath, name string, threads, ctxSize int) error
+	Stop(timeout time.Duration)
+	State() runtime.State
+	LoadedModels() []string
+	Model() string
+}
+
+const (
+	defaultModelContext = 4096
+	modelLoadPoll       = 100 * time.Millisecond
+	modelLoadTimeout    = 15 * time.Minute
+	modelStopGrace      = 5 * time.Second
 )
 
 // CommandHandler executes coordinator commands received over the WebSocket.
@@ -22,10 +48,22 @@ type CommandHandler struct {
 
 	mu     sync.RWMutex
 	sender func(api.Envelope) error
+
+	store      ModelStore
+	supervisor Supervisor
+	threads    int
+	ctxSize    int
+
+	// opMu/busy serialise model operations. A download and a llama-server start
+	// can take minutes, so Handle returns immediately instead of blocking the
+	// read loop that has to answer pings.
+	opMu sync.Mutex
+	busy bool
 }
 
 // NewCommandHandler builds a handler for an agent talking to coordinatorBase.
-// The sender is installed by the connection loop on every (re)connect.
+// The sender is installed by the connection loop on every (re)connect. A model
+// runtime is installed separately with SetModelRuntime.
 func NewCommandHandler(coordinatorBase string, log *slog.Logger) *CommandHandler {
 	if log == nil {
 		log = slog.Default()
@@ -35,7 +73,24 @@ func NewCommandHandler(coordinatorBase string, log *slog.Logger) *CommandHandler
 		log.Error("invalid coordinator URL; command validation will reject load_model", "url", coordinatorBase, "err", err)
 		base = nil
 	}
-	return &CommandHandler{base: base, log: log}
+	threads := goruntime.NumCPU()
+	if threads <= 0 {
+		threads = 1
+	}
+	return &CommandHandler{
+		base:    base,
+		log:     log,
+		threads: threads,
+		ctxSize: defaultModelContext,
+	}
+}
+
+// SetModelRuntime installs the download store and the llama-server supervisor.
+// A handler without a runtime still validates commands but reports that model
+// loading is unavailable.
+func (h *CommandHandler) SetModelRuntime(store ModelStore, supervisor Supervisor) {
+	h.store = store
+	h.supervisor = supervisor
 }
 
 // SetSender installs the function used to send replies. Passing nil disables
@@ -90,17 +145,177 @@ func (h *CommandHandler) Handle(ctx context.Context, env api.Envelope) {
 	}
 }
 
-// handleLoad is completed in Step 3.5. Until a model runtime is wired, the
-// agent reports a clear failure instead of pretending the model is loaded.
-func (h *CommandHandler) handleLoad(_ context.Context, msg api.LoadModel) {
-	h.log.Info("load_model received", "model", msg.Name)
-	h.replyModelState(msg.Name, api.ModelStateFailed, "model runtime is not configured")
+// handleLoad validates, then runs the download and start in the background so
+// the command read loop stays free to answer pings and accept unloads.
+func (h *CommandHandler) handleLoad(ctx context.Context, msg api.LoadModel) {
+	if h.store == nil || h.supervisor == nil {
+		h.replyModelState(msg.Name, api.ModelStateFailed, "model runtime is not configured")
+		return
+	}
+
+	h.opMu.Lock()
+	if h.busy {
+		h.opMu.Unlock()
+		h.replyModelState(msg.Name, api.ModelStateFailed, "another model operation is in progress")
+		return
+	}
+	h.busy = true
+	h.opMu.Unlock()
+
+	go h.runLoad(ctx, msg)
 }
 
-// handleUnload is completed in Step 3.5.
+func (h *CommandHandler) runLoad(ctx context.Context, msg api.LoadModel) {
+	defer h.finishOp()
+
+	// A repeated load for the model that is already serving is a no-op. This
+	// also means a second load command never re-downloads the file.
+	if h.supervisor.State() == runtime.StateReady && hasModel(h.supervisor.LoadedModels(), msg.Name) {
+		h.log.Info("model already loaded", "model", msg.Name)
+		h.replyModelState(msg.Name, api.ModelStateReady, "")
+		return
+	}
+
+	h.replyModelState(msg.Name, api.ModelStateLoading, "")
+
+	info := runtime.ModelInfo{
+		Name:      msg.Name,
+		File:      modelFileName(msg.Name),
+		SHA256:    msg.SHA256,
+		SizeBytes: msg.Size,
+	}
+	path, err := h.store.EnsureURL(ctx, info, msg.URL)
+	if err != nil {
+		h.log.Warn("model download failed", "model", msg.Name, "err", err)
+		h.replyModelState(msg.Name, api.ModelStateFailed, err.Error())
+		return
+	}
+
+	// Switching models: stop the current process before starting another. The
+	// download above already finished, so the old model served traffic while
+	// the new file arrived.
+	if state := h.supervisor.State(); state == runtime.StateReady || state == runtime.StateLoading {
+		h.log.Info("stopping current model before loading a new one", "model", msg.Name)
+		h.supervisor.Stop(modelStopGrace)
+	}
+
+	if err := h.supervisor.Start(ctx, path, msg.Name, h.threads, h.ctxSize); err != nil {
+		h.log.Warn("start llama-server failed", "model", msg.Name, "err", err)
+		h.replyModelState(msg.Name, api.ModelStateFailed, err.Error())
+		return
+	}
+
+	if err := h.waitReady(ctx); err != nil {
+		h.log.Warn("model did not become ready", "model", msg.Name, "err", err)
+		h.replyModelState(msg.Name, api.ModelStateFailed, err.Error())
+		return
+	}
+
+	h.log.Info("model ready", "model", msg.Name)
+	h.replyModelState(msg.Name, api.ModelStateReady, "")
+}
+
+// waitReady polls the supervisor until llama-server is ready or failed. Polling
+// keeps the command handler free of a supervisor-specific notification API and
+// is cheap relative to a model load.
+func (h *CommandHandler) waitReady(ctx context.Context) error {
+	deadline := time.NewTimer(modelLoadTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(modelLoadPoll)
+	defer ticker.Stop()
+
+	for {
+		switch h.supervisor.State() {
+		case runtime.StateReady:
+			return nil
+		case runtime.StateFailed:
+			return errors.New("llama-server failed to load the model")
+		case runtime.StateStopped:
+			return errors.New("llama-server stopped before the model became ready")
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("timed out waiting for the model to become ready")
+		case <-ticker.C:
+		}
+	}
+}
+
+func hasModel(models []string, name string) bool {
+	for _, m := range models {
+		if m == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *CommandHandler) finishOp() {
+	h.opMu.Lock()
+	h.busy = false
+	h.opMu.Unlock()
+}
+
+// modelFileName derives a safe local file name from a validated model name. The
+// command message has no file field, so the agent keeps its own convention.
+func modelFileName(name string) string {
+	if strings.HasSuffix(strings.ToLower(name), ".gguf") {
+		return name
+	}
+	return name + ".gguf"
+}
+
+// handleUnload stops llama-server in the background and reports unloaded.
 func (h *CommandHandler) handleUnload(msg api.UnloadModel) {
-	h.log.Info("unload_model received", "model", msg.Name)
-	h.replyModelState(msg.Name, api.ModelStateUnloaded, "")
+	if h.supervisor == nil {
+		h.replyModelState(msg.Name, api.ModelStateFailed, "model runtime is not configured")
+		return
+	}
+
+	h.opMu.Lock()
+	if h.busy {
+		h.opMu.Unlock()
+		h.replyModelState(msg.Name, api.ModelStateFailed, "another model operation is in progress")
+		return
+	}
+	h.busy = true
+	h.opMu.Unlock()
+
+	go func() {
+		defer h.finishOp()
+		h.log.Info("unload_model received", "model", msg.Name)
+		h.supervisor.Stop(modelStopGrace)
+		h.replyModelState(msg.Name, api.ModelStateUnloaded, "")
+	}()
+}
+
+// ReportCurrentState re-sends the supervisor's state after a reconnect so the
+// coordinator does not keep showing "loading" for a model that finished while
+// the command channel was down.
+func (h *CommandHandler) ReportCurrentState() {
+	if h.supervisor == nil {
+		return
+	}
+	name := h.supervisor.Model()
+	if name == "" {
+		return
+	}
+
+	var state string
+	switch h.supervisor.State() {
+	case runtime.StateLoading:
+		state = api.ModelStateLoading
+	case runtime.StateReady:
+		state = api.ModelStateReady
+	case runtime.StateFailed:
+		state = api.ModelStateFailed
+	default:
+		return
+	}
+	h.replyModelState(name, state, "")
 }
 
 func (h *CommandHandler) reply(env api.Envelope) {

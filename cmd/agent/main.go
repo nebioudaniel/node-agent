@@ -41,6 +41,7 @@ func run() int {
 	coordinator := flag.String("coordinator", envDefault("TC_COORDINATOR", ""), "coordinator base URL (env TC_COORDINATOR)")
 	token := flag.String("token", envDefault("TC_TOKEN", ""), "join token sent on registration (env TC_TOKEN)")
 	llamaServer := flag.String("llama-server", "llama-server", "path to the llama-server binary")
+	modelsDir := flag.String("models-dir", "", "directory for downloaded model files (default <data-dir>/models)")
 
 	defaultDataDir := ""
 	if dir, err := os.UserConfigDir(); err == nil {
@@ -55,6 +56,9 @@ func run() int {
 	if *dataDir == "" {
 		slog.Error("cannot determine data directory; pass -data-dir", "err", "os.UserConfigDir failed")
 		return 1
+	}
+	if *modelsDir == "" {
+		*modelsDir = filepath.Join(*dataDir, "models")
 	}
 
 	standalone := *coordinator == ""
@@ -117,13 +121,17 @@ func run() int {
 
 		client := agent.NewClient(*coordinator, *dataDir, slog.Default())
 		client.SetSampler(sampler)
+		client.SetLoadedModels(supervisor.LoadedModels)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			client.Run(ctx, *token, s)
 		}()
 
+		modelStore := runtime.NewStore(*modelsDir, *coordinator, "", nil)
+		modelStore.Token = client.TokenFunc()
 		commands := agent.NewCommandHandler(*coordinator, slog.Default())
+		commands.SetModelRuntime(modelStore, supervisor)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

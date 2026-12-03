@@ -16,6 +16,23 @@ export type Heartbeat = {
 
 export type WorkerStatus = "online" | "stale" | "offline" | "pending";
 
+/** Latest model lifecycle report from a worker's command channel. */
+export type ModelState = {
+  name: string;
+  state: "loading" | "ready" | "failed" | "unloaded" | string;
+  error?: string;
+};
+
+/** Model metadata registered with the coordinator. */
+export type Model = {
+  name: string;
+  file: string;
+  sha256: string;
+  size_bytes: number;
+  min_ram_bytes: number;
+  context: number;
+};
+
 export type Worker = {
   id: string;
   hostname: string;
@@ -27,8 +44,36 @@ export type Worker = {
   labels: Record<string, string> | null;
   last_seen: string;
   last: Heartbeat;
+  model_state?: ModelState | null;
   status: WorkerStatus;
 };
+
+/** Response body from POST /v1/workers/{id}/models. */
+export type LoadModelResponse = {
+  name: string;
+  state: string;
+};
+
+/** An API failure with the coordinator's status code and readable message. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+function redirectToLogin(): void {
+  if (typeof window !== "undefined") {
+    // A full navigation (rather than router.push) guarantees stale client
+    // state is dropped when the session expires. This helper is not a React
+    // component, so the router hook is not available here.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+    window.location.href = "/login";
+  }
+}
 
 /** Sent to POST /v1/admin/login. */
 export type LoginRequest = {
@@ -76,4 +121,59 @@ export async function login(password: string): Promise<boolean> {
   });
 
   return res.ok;
+}
+
+/** Fetch the registered models that can be loaded on a worker. */
+export async function getModels(): Promise<Model[]> {
+  const res = await fetch("/api/v1/models", {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+
+  if (res.status === 401) {
+    redirectToLogin();
+    throw new Error("unauthorized");
+  }
+
+  if (!res.ok) {
+    throw new Error(`failed to load models: ${res.status}`);
+  }
+
+  return (await res.json()) as Model[];
+}
+
+/**
+ * Ask a worker to load a model. The coordinator returns 202 when the command
+ * was sent; the model is not ready yet. 409 means the request was refused
+ * (offline worker, not enough RAM, no command channel) and 404 means the model
+ * is unknown; in both cases the response body is a readable explanation.
+ */
+export async function loadModel(
+  workerId: string,
+  name: string,
+): Promise<LoadModelResponse> {
+  const res = await fetch(
+    `/api/v1/workers/${encodeURIComponent(workerId)}/models`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    },
+  );
+
+  if (res.status === 401) {
+    redirectToLogin();
+    throw new Error("unauthorized");
+  }
+
+  if (!res.ok) {
+    const body = (await res.text()).trim();
+    throw new ApiError(
+      body || `failed to load model: ${res.status}`,
+      res.status,
+    );
+  }
+
+  return (await res.json()) as LoadModelResponse;
 }
