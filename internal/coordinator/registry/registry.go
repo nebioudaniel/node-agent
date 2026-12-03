@@ -155,6 +155,26 @@ func (r *Registry) CheckSecret(id string, secret string) bool {
 	return subtle.ConstantTimeCompare(w.SecretHash[:], got[:]) == 1
 }
 
+// FindBySecret returns the id of the worker whose secret hashes to the given
+// secret. It compares every stored hash in constant time so timing does not
+// reveal how many workers exist or which one matched. The bool is false when
+// no worker matches.
+func (r *Registry) FindBySecret(secret string) (id string, ok bool) {
+	got := HashSecret(secret)
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var found int
+	for workerID, w := range r.workers {
+		if subtle.ConstantTimeCompare(w.SecretHash[:], got[:]) == 1 {
+			id = workerID
+			found = 1
+		}
+	}
+	return id, found == 1
+}
+
 // Get returns a defensive copy of the worker as a View, or ErrUnknownWorker
 // if id is not present. Status is computed on read from LastSeen and now().
 func (r *Registry) Get(id string) (*View, error) {
