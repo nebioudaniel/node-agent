@@ -24,13 +24,16 @@ import (
 
 // Server holds the dependencies for coordinator HTTP handlers.
 type Server struct {
-	reg       *registry.Registry
-	tokens    *TokenStore
-	admin     *AdminAuth
-	models    *ModelService
-	gateway   *Gateway
-	publicURL string
-	log       *slog.Logger
+	reg            *registry.Registry
+	tokens         *TokenStore
+	admin          *AdminAuth
+	models         *ModelService
+	gateway        *Gateway
+	publicURL      string
+	tasks          store.TaskStore
+	streams        *TaskStreams
+	chatFirstToken time.Duration
+	log            *slog.Logger
 }
 
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
@@ -65,6 +68,34 @@ func WithPublicURL(u string) Option {
 	}
 }
 
+// WithTasks injects the task store used by the chat endpoint. Tests use the
+// in-memory store; production uses the same Postgres store as the registry.
+func WithTasks(st store.TaskStore) Option {
+	return func(s *Server) {
+		if st != nil {
+			s.tasks = st
+		}
+	}
+}
+
+// WithStreams injects the SSE router so tests can observe worker messages.
+func WithStreams(streams *TaskStreams) Option {
+	return func(s *Server) {
+		if streams != nil {
+			s.streams = streams
+		}
+	}
+}
+
+// WithChatTimeout overrides how long a chat request waits for its first token.
+func WithChatTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.chatFirstToken = d
+		}
+	}
+}
+
 // NewHandlerWithGateway is NewHandlerWithModels with an explicit command
 // gateway. Callers that need to push commands to workers (and tests) keep the
 // gateway pointer; production uses the convenience constructors above.
@@ -73,12 +104,15 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *Ad
 		gateway = NewGateway(nil)
 	}
 	s := &Server{
-		reg:     reg,
-		tokens:  tokens,
-		admin:   admin,
-		models:  models,
-		gateway: gateway,
-		log:     slog.Default(),
+		reg:            reg,
+		tokens:         tokens,
+		admin:          admin,
+		models:         models,
+		gateway:        gateway,
+		tasks:          store.NewMemoryTaskStore(),
+		streams:        NewTaskStreams(),
+		chatFirstToken: 60 * time.Second,
+		log:            slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -95,6 +129,8 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *Ad
 	// The worker list and join-token creation are admin-only.
 	mux.HandleFunc("GET /v1/workers", s.requireAdmin(s.handleListWorkers))
 	mux.HandleFunc("POST /v1/join-tokens", s.requireAdmin(s.handleCreateJoinToken))
+	// Chat shares the admin session until real user auth arrives in Phase 5.
+	mux.HandleFunc("POST /v1/chat/completions", s.requireAdmin(s.handleChat))
 	// Model registration is admin-only. Listing accepts an admin session or a
 	// worker secret. Downloads accept a worker secret only.
 	mux.HandleFunc("POST /v1/models", s.requireAdmin(s.handleAddModel))
@@ -336,7 +372,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(gatewayReadLimit)
 
 	s.gateway.Attach(id, conn)
-	defer s.gateway.Detach(id, conn)
+	defer func() {
+		s.gateway.Detach(id, conn)
+		// A dead command channel means the agent cannot finish its work. Fail
+		// its open chat stream now instead of waiting for the reaper.
+		s.streams.WorkerDisconnected(id)
+	}()
 
 	s.log.Info("worker command channel connected", "worker", id)
 	defer s.log.Info("worker command channel disconnected", "worker", id)
@@ -374,6 +415,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := s.reg.SetModelState(id, *env.ModelState); err != nil {
 				s.log.Warn("store model state failed", "worker", id, "err", err)
+			}
+		case api.MessageTaskStarted, api.MessageToken, api.MessageTaskDone, api.MessageTaskError:
+			if taskID, ok := s.streams.TaskIDForWorker(id); ok {
+				if ev, ok := EnvelopeFor(taskID, env); ok {
+					s.streams.Deliver(taskID, ev)
+				}
 			}
 		default:
 			s.log.Warn("unknown worker message ignored", "worker", id, "type", env.Type)
