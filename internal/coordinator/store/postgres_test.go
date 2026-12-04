@@ -41,7 +41,9 @@ func testStore(t *testing.T) (*Postgres, *pgxpool.Pool, context.Context) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, "TRUNCATE workers, join_tokens, models RESTART IDENTITY"); err != nil {
+	// tasks references workers(id), so it must be truncated together with
+	// workers or Postgres refuses the truncate.
+	if _, err := pool.Exec(ctx, "TRUNCATE workers, join_tokens, models, tasks RESTART IDENTITY"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return NewPostgres(pool), pool, ctx
