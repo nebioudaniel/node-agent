@@ -141,6 +141,30 @@ ok  	node-agent/internal/server	6.154s
 ?   	node-agent/migrations	[no test files]
 ```
 
+### Manual check with a fake worker (no `llama-server` installed)
+
+A temporary fake worker registered over HTTP, connected to the real command
+WebSocket, and streamed token messages. Real `curl -N` output against a real
+coordinator on `127.0.0.1:9196`:
+
+```text
+=== 503 with no worker ===
+{"error":"no capacity"}
+
+HTTP 503
+=== curl -N with --max-time 2 (simulates Ctrl+C after 2s) ===
+data: {"worker":"fake-host-a"}
+
+data: {"choices":[{"delta":{"content":"tok00 "}}]}
+... (tok01 … tok08)
+
+=== scheduler log line ===
+level=INFO msg="scheduling decision" task=tsk_253bf3b6656c worker=wrk_128a940f8f22 worker_name=fake-host-a score=88 candidates=1
+```
+
+The fake worker was deleted after the run. No real model or `llama-server` was
+used.
+
 ## 9. Execution walkthrough
 
 1. Admin logs in and POSTs `{"model":"tiny","messages":[{"role":"user","content":"hi"}]}`.

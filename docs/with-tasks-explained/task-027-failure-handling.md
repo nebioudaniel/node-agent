@@ -119,6 +119,36 @@ ok  	node-agent/internal/metrics	3.529s
 ok  	node-agent/internal/server	4.519s
 ```
 
+### Manual checks with fake workers (no `llama-server` installed)
+
+Three real experiments used the real coordinator and temporary fake agents;
+nothing was verified against a real llama-server.
+
+```text
+=== EXP1: kill -9 answering agent mid-answer ===
+data: {"worker":"exp1-a"}
+data: {"choices":[{"delta":{"content":"tok00 "}}]}
+... (tok01 … tok04)
+event: error
+data: {"error":"worker_lost"}
+level=WARN msg="task failed" task=tsk_d0644f0fb6c5 worker=wrk_5ccfdf645371 reason=worker_lost
+
+=== EXP2: worker dies before first token -> retry on other worker ===
+data: {"worker":"EXP2-first"}
+data: {"worker":"EXP2-second"}
+data: {"choices":[{"delta":{"content":"tok00 "}}]}
+level=INFO msg="retrying task on another worker" task=tsk_732daf0c4d62 from=wrk_c23719f505b3 to=wrk_bd0f0683fd89 score=70 candidates=2
+
+=== EXP3: llama-server-only failure simulated before first token ===
+data: {"worker":"EXP3-first"}
+data: {"worker":"EXP3-second"}
+data: {"choices":[{"delta":{"content":"tok00 "}}]}
+level=INFO msg="retrying task on another worker" task=tsk_16ff584f9ba8 from=wrk_ea2f3f46c4ed to=wrk_29b4fb7719b5 score=70 candidates=2
+```
+
+EXP3 is a fake simulation: the agent sent `task_error` with "llama-server
+exited" rather than actually killing a llama-server process.
+
 ## 9. Execution walkthrough
 
 1. Two online workers with `tiny` loaded exist; the first has the better score.
