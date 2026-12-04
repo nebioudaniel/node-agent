@@ -155,10 +155,10 @@ func TestChatBothWorkersDeadEndsWithError(t *testing.T) {
 	if event != "error" || !strings.Contains(data, "second worker dead") {
 		t.Errorf("event/data = %s / %s, want the second worker error", event, data)
 	}
-	task, ok := env.tasks.Task(first.TaskID)
-	if !ok || task.Status != "failed" {
-		t.Errorf("task = %+v, want failed", task)
-	}
+	waitFor(t, 2*time.Second, "failed task", func() bool {
+		task, ok := env.tasks.Task(first.TaskID)
+		return ok && task.Status == "failed"
+	})
 }
 
 func TestChatReaperTimeoutEndsStream(t *testing.T) {
