@@ -95,11 +95,12 @@ func TestChatRetriesBeforeFirstToken(t *testing.T) {
 		t.Errorf("last frame = %s, want [DONE]", got)
 	}
 
-	task, ok := env.tasks.Task(first.TaskID)
-	if !ok {
-		t.Fatal("task was not stored")
-	}
-	if task.Status != "done" || task.WorkerID != "wrk_second" {
+	waitFor(t, 2*time.Second, "retried task to be done", func() bool {
+		task, ok := env.tasks.Task(first.TaskID)
+		return ok && task.Status == "done"
+	})
+	task, _ := env.tasks.Task(first.TaskID)
+	if task.WorkerID != "wrk_second" {
 		t.Errorf("task = %+v, want done on wrk_second", task)
 	}
 }
