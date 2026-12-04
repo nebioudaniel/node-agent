@@ -74,9 +74,7 @@ func main() {
 			pool.Close()
 			os.Exit(1)
 		}
-		for _, w := range loaded {
-			reg.Add(w)
-		}
+		coordinator.RestoreWorkers(reg, loaded, time.Now())
 		slog.Info("loaded persisted workers", "count", len(loaded))
 	} else {
 		modelStore = store.NewMemoryModelStore()
