@@ -374,8 +374,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.gateway.Attach(id, conn)
 	defer func() {
 		s.gateway.Detach(id, conn)
-		// A dead command channel means the agent cannot finish its work. Fail
-		// its open chat stream now instead of waiting for the reaper.
+		// A dead command channel means the agent cannot finish running work.
+		// Fail it now instead of waiting for the offline timeout. Tasks that
+		// have not produced a first token are retried by the chat handler.
+		_ = s.tasks.FailRunningTasksOfWorker(context.Background(), id, "worker_lost")
 		s.streams.WorkerDisconnected(id)
 	}()
 

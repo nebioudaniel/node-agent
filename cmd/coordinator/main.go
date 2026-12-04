@@ -94,15 +94,25 @@ func main() {
 	admin := coordinator.NewAdminAuth(nil, adminPassword)
 
 	gateway := coordinator.NewGateway(slog.Default())
+	streams := coordinator.NewTaskStreams()
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin,
 			coordinator.NewModelService(modelStore, *modelsDir), gateway,
-			coordinator.WithPublicURL(*publicURL), coordinator.WithTasks(taskStore)),
+			coordinator.WithPublicURL(*publicURL), coordinator.WithTasks(taskStore),
+			coordinator.WithStreams(streams)),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.
 	go registry.RunSweeper(ctx, reg, 5*time.Second, slog.Default())
+
+	// The reaper marks stalled tasks failed and ends their open SSE streams.
+	go coordinator.RunReaper(ctx, taskStore, nil, coordinator.ReaperConfig{
+		OnTimeout: func(taskID, reason string) {
+			slog.Warn("ending timed-out chat stream", "task", taskID, "reason", reason)
+			streams.FailTask(taskID, reason)
+		},
+	})
 
 	// Write-behind: heartbeats only mark workers dirty. This flushes the batch
 	// every 15s and once more after the HTTP server has stopped accepting work.
