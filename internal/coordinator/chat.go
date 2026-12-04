@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"node-agent/internal/api"
@@ -257,7 +258,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				}
 				writeSSE(w, flusher, "error", mustJSON(map[string]string{"error": ev.Error}))
 				_ = s.tasks.SetTaskStatus(context.Background(), taskID, status, "failed")
-				s.log.Warn("task failed", "task", taskID, "worker", chosen, "reason", ev.Error)
+				// ev.Error is supplied by a worker. Send it to the user, but
+				// never log it verbatim: a buggy worker could echo prompt or
+				// answer text in an error string.
+				s.log.Warn("task failed", "task", taskID, "worker", chosen, "reason", errorCode(ev.Error))
 				return
 			}
 		}
@@ -290,6 +294,27 @@ func mustJSON(v any) string {
 		return `{"error":"encoding failed"}`
 	}
 	return string(b)
+}
+
+// errorCode reduces a worker-supplied error string to a small, fixed set of
+// categories for logs. The full string still goes to the HTTP client as an SSE
+// error frame; it is deliberately not logged or persisted.
+func errorCode(reason string) string {
+	r := strings.ToLower(reason)
+	switch {
+	case strings.Contains(r, "worker_lost"):
+		return "worker_lost"
+	case strings.Contains(r, "cancel"):
+		return "cancelled"
+	case strings.Contains(r, "timeout"):
+		return "timeout"
+	case strings.Contains(r, "no model"):
+		return "no_model"
+	case strings.Contains(r, "capacity"):
+		return "no_capacity"
+	default:
+		return "worker_error"
+	}
 }
 
 func writeChatError(w http.ResponseWriter, status int, message string) {
