@@ -43,6 +43,9 @@ type TaskStore interface {
 	// SetTaskResult marks running -> done and stores token counts.
 	SetTaskResult(ctx context.Context, id string, promptTokens, completionTokens int) error
 	FailTasksOfWorker(ctx context.Context, workerID, reason string) error
+	// FailRunningTasksOfWorker fails only tasks that already started. Tasks
+	// still assigned are retried by the chat handler instead.
+	FailRunningTasksOfWorker(ctx context.Context, workerID, reason string) error
 	ListRunning(ctx context.Context) ([]Task, error)
 }
 
@@ -143,6 +146,21 @@ func (m *MemoryTaskStore) Task(id string) (Task, bool) {
 	defer m.mu.RUnlock()
 	t, ok := m.tasks[id]
 	return t, ok
+}
+
+func (m *MemoryTaskStore) FailRunningTasksOfWorker(_ context.Context, workerID, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, t := range m.tasks {
+		if t.WorkerID == workerID && t.Status == "running" {
+			t.Status = "failed"
+			t.Error = reason
+			now := time.Now()
+			t.FinishedAt = &now
+			m.tasks[id] = t
+		}
+	}
+	return nil
 }
 
 func (m *MemoryTaskStore) ListRunning(_ context.Context) ([]Task, error) {
