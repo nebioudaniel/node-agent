@@ -34,6 +34,7 @@ This directory contains educational explanations for each implementation task in
 | `task-026` | Chat endpoint with SSE | Step 4.4 | [task-026-chat-sse.md](./task-026-chat-sse.md) |
 | `task-027` | Failure handling | Step 4.5 | [task-027-failure-handling.md](./task-027-failure-handling.md) |
 | `task-028` | Chat page | Step 4.6 | [task-028-chat-page.md](./task-028-chat-page.md) |
+| `task-029` | Leak audit and SSE parser tests | Phase 4 follow-up | [task-029-no-leaks-sse-tests.md](./task-029-no-leaks-sse-tests.md) |
 
 ## Conventions
 
