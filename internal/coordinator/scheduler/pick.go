@@ -28,10 +28,7 @@ func PickExcluding(cands []Candidate, m Model, excluded map[string]bool) (string
 		if !loaded && c.AllocatableRAM < m.MinRAMBytes {
 			continue
 		}
-		score := 40*(1-c.CPUPercent/100) - 15*float64(c.ActiveTasks)
-		if loaded {
-			score += 50
-		}
+		score := Score(c, m)
 		if !have || score > bestScore || (score == bestScore && c.ID < bestID) {
 			bestScore = score
 			bestID = c.ID
@@ -42,6 +39,17 @@ func PickExcluding(cands []Candidate, m Model, excluded map[string]bool) (string
 		return "", false
 	}
 	return bestID, true
+}
+
+// Score is the ranking function used by Pick. Exporting it lets the chat
+// handler log the actual score of the worker it chose without duplicating the
+// formula.
+func Score(c Candidate, m Model) float64 {
+	score := 40*(1-c.CPUPercent/100) - 15*float64(c.ActiveTasks)
+	if contains(c.LoadedModels, m.Name) {
+		score += 50
+	}
+	return score
 }
 
 type Candidate struct {
