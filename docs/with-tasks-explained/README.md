@@ -28,6 +28,10 @@ This directory contains educational explanations for each implementation task in
 | `task-020` | Runtime supervisor (llama-server) | Step 3.3 | [task-020-supervisor.md](./task-020-supervisor.md) |
 | `task-021` | WebSocket command channel | Step 3.4 | [task-021-websocket-commands.md](./task-021-websocket-commands.md) |
 | `task-022` | Load a model end to end | Step 3.5 | [task-022-load-model.md](./task-022-load-model.md) |
+| `task-023` | Allocatable RAM and scheduler pick | Step 4.1 | [task-023-scheduler.md](./task-023-scheduler.md) |
+| `task-024` | Tasks and the reaper | Step 4.2 | [task-024-tasks.md](./task-024-tasks.md) |
+| `task-025` | run_task messages (partial) | Step 4.3 | [task-025-run-task.md](./task-025-run-task.md) |
+| `task-026` | Chat endpoint with SSE | Step 4.4 | [task-026-chat-sse.md](./task-026-chat-sse.md) |
 
 ## Conventions
 

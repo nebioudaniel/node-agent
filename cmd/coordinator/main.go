@@ -36,6 +36,7 @@ func main() {
 	reg := registry.New(nil)
 	tokens := coordinator.NewTokenStore(nil)
 	var modelStore store.ModelStore
+	var taskStore store.TaskStore
 	var pool *pgxpool.Pool
 
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
@@ -65,6 +66,7 @@ func main() {
 		reg = registry.NewWithStore(nil, pg)
 		tokens = coordinator.NewTokenStoreWithPersister(nil, pg)
 		modelStore = pg
+		taskStore = pg
 
 		loaded, err := pg.LoadWorkers(ctx)
 		if err != nil {
@@ -78,6 +80,7 @@ func main() {
 		slog.Info("loaded persisted workers", "count", len(loaded))
 	} else {
 		modelStore = store.NewMemoryModelStore()
+		taskStore = store.NewMemoryTaskStore()
 		slog.Warn("DATABASE_URL is not set; using in-memory storage")
 	}
 
@@ -92,8 +95,10 @@ func main() {
 
 	gateway := coordinator.NewGateway(slog.Default())
 	srv := &http.Server{
-		Addr:    *addr,
-		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin, coordinator.NewModelService(modelStore, *modelsDir), gateway, coordinator.WithPublicURL(*publicURL)),
+		Addr: *addr,
+		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin,
+			coordinator.NewModelService(modelStore, *modelsDir), gateway,
+			coordinator.WithPublicURL(*publicURL), coordinator.WithTasks(taskStore)),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.

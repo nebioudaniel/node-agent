@@ -30,6 +30,7 @@ type Supervisor interface {
 	State() runtime.State
 	LoadedModels() []string
 	Model() string
+	BaseURL() string
 }
 
 const (
@@ -59,6 +60,11 @@ type CommandHandler struct {
 	// read loop that has to answer pings.
 	opMu sync.Mutex
 	busy bool
+
+	// taskCancels lets a cancel_task command stop a streaming llama-server
+	// request. One task runs per connection slot; the map is keyed by task id.
+	taskMu      sync.Mutex
+	taskCancels map[string]context.CancelFunc
 }
 
 // NewCommandHandler builds a handler for an agent talking to coordinatorBase.
@@ -78,10 +84,11 @@ func NewCommandHandler(coordinatorBase string, log *slog.Logger) *CommandHandler
 		threads = 1
 	}
 	return &CommandHandler{
-		base:    base,
-		log:     log,
-		threads: threads,
-		ctxSize: defaultModelContext,
+		base:        base,
+		log:         log,
+		threads:     threads,
+		ctxSize:     defaultModelContext,
+		taskCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -139,6 +146,19 @@ func (h *CommandHandler) Handle(ctx context.Context, env api.Envelope) {
 			return
 		}
 		h.handleUnload(msg)
+
+	case api.MessageRunTask:
+		if env.RunTask == nil || env.RunTask.TaskID == "" || env.RunTask.Model == "" || len(env.RunTask.Messages) == 0 {
+			h.log.Warn("rejected run_task", "err", "missing task id, model or messages")
+			h.replyTaskError(idOf(env.RunTask), "invalid run_task")
+			return
+		}
+		h.handleRunTask(ctx, *env.RunTask)
+
+	case api.MessageCancelTask:
+		if env.CancelTask != nil {
+			h.cancelTask(env.CancelTask.TaskID)
+		}
 
 	default:
 		h.log.Warn("unknown command type ignored", "type", env.Type)

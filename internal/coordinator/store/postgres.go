@@ -308,6 +308,28 @@ func (p *Postgres) SetTaskStatus(ctx context.Context, id, from, to string) error
 	return nil
 }
 
+func (p *Postgres) SetTaskWorker(ctx context.Context, id, workerID string) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE tasks SET worker_id=$1 WHERE id=$2 AND status='assigned'`, workerID, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrTaskConflict
+	}
+	return nil
+}
+
+func (p *Postgres) SetTaskResult(ctx context.Context, id string, promptTokens, completionTokens int) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE tasks SET status='done', prompt_tokens=$1, completion_tokens=$2, finished_at=now() WHERE id=$3 AND status='running'`, promptTokens, completionTokens, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrTaskConflict
+	}
+	return nil
+}
+
 func (p *Postgres) FailTasksOfWorker(ctx context.Context, workerID, reason string) error {
 	_, err := p.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$1, finished_at=now() WHERE worker_id=$2 AND status IN ('assigned','running')`, reason, workerID)
 	return err
