@@ -32,6 +32,7 @@ This directory contains educational explanations for each implementation task in
 | `task-024` | Tasks and the reaper | Step 4.2 | [task-024-tasks.md](./task-024-tasks.md) |
 | `task-025` | run_task messages (partial) | Step 4.3 | [task-025-run-task.md](./task-025-run-task.md) |
 | `task-026` | Chat endpoint with SSE | Step 4.4 | [task-026-chat-sse.md](./task-026-chat-sse.md) |
+| `task-027` | Failure handling | Step 4.5 | [task-027-failure-handling.md](./task-027-failure-handling.md) |
 
 ## Conventions
 
