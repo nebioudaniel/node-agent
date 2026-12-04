@@ -335,6 +335,11 @@ func (p *Postgres) FailTasksOfWorker(ctx context.Context, workerID, reason strin
 	return err
 }
 
+func (p *Postgres) FailRunningTasksOfWorker(ctx context.Context, workerID, reason string) error {
+	_, err := p.pool.Exec(ctx, `UPDATE tasks SET status='failed', error=$1, finished_at=now() WHERE worker_id=$2 AND status='running'`, reason, workerID)
+	return err
+}
+
 func (p *Postgres) ListRunning(ctx context.Context) ([]Task, error) {
 	rows, err := p.pool.Query(ctx, `SELECT id,user_id,model,status,worker_id,created_at,started_at,finished_at,error,prompt_tokens,completion_tokens FROM tasks WHERE status IN ('running','assigned')`)
 	if err != nil {

@@ -24,6 +24,7 @@ const chatTestSecret = "chat-worker-secret"
 type chatEnv struct {
 	h       http.Handler
 	cookie  *http.Cookie
+	reg     *registry.Registry
 	gw      *Gateway
 	ws      *fakeWS
 	tasks   *store.MemoryTaskStore
@@ -82,12 +83,34 @@ func newChatEnv(t *testing.T) *chatEnv {
 	return &chatEnv{
 		h:       h,
 		cookie:  cookie,
+		reg:     reg,
 		gw:      gw,
 		ws:      ws,
 		tasks:   tasks,
 		streams: streams,
 		setNow:  func(t time.Time) { now = t },
 	}
+}
+
+// addWorker registers a second online worker and attaches it to the same
+// Gateway. A higher CPU value gives it a lower score than the first worker, so
+// it is only picked after a retry.
+func (e *chatEnv) addWorker(t *testing.T, id, host string, cpu float64) *fakeWS {
+	t.Helper()
+	if err := e.reg.Register(id, host, "darwin", "arm64", "cpu", 8,
+		8_000_000_000, nil, registry.HashSecret("second-worker-secret")); err != nil {
+		t.Fatalf("register second worker: %v", err)
+	}
+	e.reg.RecordHeartbeat(id, api.Heartbeat{
+		WorkerID:          id,
+		CPUPercent:        cpu,
+		RAMTotalBytes:     8_000_000_000,
+		RAMAvailableBytes: 7_000_000_000,
+		LoadedModels:      []string{"tiny"},
+	})
+	ws := newFakeWS()
+	e.gw.Attach(id, ws)
+	return ws
 }
 
 func (e *chatEnv) request(t *testing.T, body string) (*http.Request, *httptest.ResponseRecorder) {

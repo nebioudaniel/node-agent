@@ -134,6 +134,37 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.streams.Remove(taskID)
 	}()
 
+	// retryOn moves one assigned task to another worker before any token has
+	// been shown. The client only sees a short delay; the failed worker is
+	// excluded from the next Pick.
+	retryOn := func(failed string) (string, bool) {
+		next, ok := scheduler.PickExcluding(cands, model, map[string]bool{failed: true})
+		if !ok {
+			return "", false
+		}
+		if err := s.tasks.SetTaskWorker(context.Background(), taskID, next); err != nil {
+			s.log.Warn("retry assignment failed", "task", taskID, "err", err)
+			return "", false
+		}
+		s.streams.Remove(taskID)
+		chosen = next
+		stream.WorkerID = next
+		s.streams.Add(stream)
+		if err := s.sendTask(next, taskID, mod.Name, req.Messages, req.MaxTokens); err != nil {
+			s.log.Warn("retry send failed", "task", taskID, "worker", next, "err", err)
+			return "", false
+		}
+		var retryScore float64
+		for _, c := range cands {
+			if c.ID == next {
+				retryScore = scheduler.Score(c, model)
+			}
+		}
+		s.log.Info("retrying task on another worker", "task", taskID,
+			"from", failed, "to", next, "score", retryScore, "candidates", len(cands))
+		return next, true
+	}
+
 	if err := s.sendTask(chosen, taskID, mod.Name, req.Messages, req.MaxTokens); err != nil {
 		s.log.Warn("send run_task failed", "task", taskID, "worker", chosen, "err", err)
 		_ = s.tasks.SetTaskStatus(context.Background(), taskID, "assigned", "failed")
@@ -150,6 +181,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	status := "assigned"
 	started := false
+	retried := false
 	firstToken := time.NewTimer(s.chatFirstToken)
 	defer firstToken.Stop()
 
@@ -213,6 +245,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 
 			case "error":
+				// Before the first token, one retry on a different worker is
+				// invisible to the client apart from the delay. Once tokens
+				// have been shown, an error must end the stream instead.
+				if !started && !retried {
+					retried = true
+					if next, ok := retryOn(chosen); ok {
+						writeSSE(w, flusher, "", mustJSON(map[string]string{"worker": names[next]}))
+						continue
+					}
+				}
 				writeSSE(w, flusher, "error", mustJSON(map[string]string{"error": ev.Error}))
 				_ = s.tasks.SetTaskStatus(context.Background(), taskID, status, "failed")
 				s.log.Warn("task failed", "task", taskID, "worker", chosen, "reason", ev.Error)
