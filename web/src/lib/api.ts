@@ -111,6 +111,37 @@ export async function getWorkers(): Promise<Worker[]> {
   return (await res.json()) as Worker[];
 }
 
+/** Request body for POST /v1/chat/completions. */
+export type ChatRequest = {
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  max_tokens?: number;
+};
+
+/**
+ * Start a streaming chat completion. The caller inspects the status (503 for
+ * "no capacity") and reads the body with readSSE.
+ */
+export async function streamChat(
+  req: ChatRequest,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const res = await fetch("/api/v1/chat/completions", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+    signal,
+  });
+
+  if (res.status === 401) {
+    redirectToLogin();
+    throw new Error("unauthorized");
+  }
+
+  return res;
+}
+
 /** Log in with the admin password. The coordinator sets the session cookie. */
 export async function login(password: string): Promise<boolean> {
   const res = await fetch("/api/v1/admin/login", {
