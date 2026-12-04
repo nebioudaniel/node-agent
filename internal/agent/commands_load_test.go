@@ -43,13 +43,14 @@ func (f *fakeModelStore) snapshot() (int, runtime.ModelInfo, string) {
 }
 
 type fakeSupervisor struct {
-	mu     sync.Mutex
-	state  runtime.State
-	model  string
-	starts int
-	path   string
-	name   string
-	err    error
+	mu      sync.Mutex
+	state   runtime.State
+	model   string
+	starts  int
+	path    string
+	name    string
+	err     error
+	baseURL string
 }
 
 func (f *fakeSupervisor) Start(_ context.Context, modelPath, name string, _ int, _ int) error {
@@ -93,6 +94,12 @@ func (f *fakeSupervisor) Model() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.model
+}
+
+func (f *fakeSupervisor) BaseURL() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.baseURL
 }
 
 func (f *fakeSupervisor) snapshot() (int, string, string) {
