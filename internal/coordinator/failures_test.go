@@ -165,9 +165,13 @@ func TestChatBothWorkersDeadEndsWithError(t *testing.T) {
 func TestChatReaperTimeoutEndsStream(t *testing.T) {
 	env := newChatEnv(t)
 	taskID := "tsk_reaper"
+	// Fixed reference time + injected clock (ReaperConfig.Now) so the test does
+	// not depend on the wall clock; the task is created already past the
+	// first-token timeout.
+	createdAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := env.tasks.CreateTask(context.Background(), store.Task{
 		ID: taskID, Status: "assigned", WorkerID: "wrk_chat",
-		CreatedAt: time.Now().Add(-time.Hour),
+		CreatedAt: createdAt,
 	}); err != nil {
 		t.Fatalf("create task: %v", err)
 	}
@@ -179,6 +183,8 @@ func TestChatReaperTimeoutEndsStream(t *testing.T) {
 	go RunReaper(ctx, env.tasks, nil, ReaperConfig{
 		Interval:          10 * time.Millisecond,
 		FirstTokenTimeout: 50 * time.Millisecond,
+		// injected clock: reaper "now" is createdAt + 1 minute (> 50ms timeout)
+		Now: func() time.Time { return createdAt.Add(time.Minute) },
 		OnTimeout: func(id, reason string) {
 			env.streams.FailTask(id, reason)
 		},
