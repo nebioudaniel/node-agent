@@ -237,10 +237,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 						status = "running"
 					}
 				}
-				writeSSE(w, flusher, "", "[DONE]")
+				// Persist the terminal task state BEFORE emitting [DONE], so a
+				// client that reads the task store after [DONE] never sees a
+				// stale "running". (Fixes a count=50/-cpu 1 race in
+				// TestChatSSEStreamsTokensOneByOne.)
 				if err := s.tasks.SetTaskResult(context.Background(), taskID, ev.PromptTokens, ev.CompletionTokens); err != nil {
 					s.log.Warn("mark task done failed", "task", taskID, "err", err)
 				}
+				writeSSE(w, flusher, "", "[DONE]")
 				s.log.Info("task done", "task", taskID, "worker", chosen,
 					"prompt_tokens", ev.PromptTokens, "completion_tokens", ev.CompletionTokens)
 				return
