@@ -118,6 +118,10 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *Ad
 		opt(s)
 	}
 	mux := http.NewServeMux()
+	// /healthz is the only unauthenticated read-only route. Container
+	// orchestration (Docker HEALTHCHECK, Caddy, load balancers) uses it and it
+	// deliberately exposes no registry or model data.
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("GET /v1/workers/{id}/connect", s.requireWorker(s.handleConnect))
