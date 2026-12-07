@@ -1,0 +1,37 @@
+[Unit]
+Description=Team Compute Agent
+Documentation=https://github.com/nebioudaniel/node-agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Run as a normal user, NEVER root. Replace YOUR_USER with the login account
+# that owns the agent data directory and the downloaded models.
+User=YOUR_USER
+Group=YOUR_USER
+
+# TC_COORDINATOR and TC_TOKEN live in this file (mode 0600), not in
+# ExecStart, so the join token does not appear in `ps` output.
+# Example file:
+#   TC_COORDINATOR=http://192.168.1.50:9090
+#   TC_TOKEN=<join token>
+EnvironmentFile=/home/YOUR_USER/.config/team-compute-agent/agent.env
+
+ExecStart=/usr/local/bin/node-agent \
+    -data-dir /home/YOUR_USER/.config/team-compute-agent \
+    -llama-server /usr/local/bin/llama-server
+
+Restart=on-failure
+RestartSec=3
+
+# Basic hardening. Keep ReadWritePaths in sync with -data-dir.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/YOUR_USER/.config/team-compute-agent
+
+[Install]
+WantedBy=multi-user.target

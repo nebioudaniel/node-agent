@@ -1,0 +1,19 @@
+.git
+.gitignore
+.zed
+.github
+.DS_Store
+
+# never sent to the daemon: large, generated, or irrelevant to the build
+node_modules/
+web/node_modules/
+web/.next/
+bin/
+agent
+node-agent
+*.gguf
+models/
+docs/
+EVERYTHING_EXPLAINED.md
+deploy/docker-compose.yml
+deploy/.env

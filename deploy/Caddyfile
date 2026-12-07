@@ -1,0 +1,25 @@
+# Trusted-LAN HTTP mode (default).
+# UI:            http://<server>:8080
+# Coordinator:   http://<server>:9090   (agents connect here directly)
+#
+# The /api prefix is stripped, so /api/v1/workers -> coordinator /v1/workers.
+# flush_interval -1 disables response buffering for SSE chat tokens.
+{$TC_SITE_ADDR::80} {
+	encode zstd gzip
+
+	handle_path /api/* {
+		reverse_proxy coordinator:9090 {
+			flush_interval -1
+		}
+	}
+
+	handle /v1/* {
+		reverse_proxy coordinator:9090 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
