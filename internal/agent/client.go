@@ -36,6 +36,7 @@ type Client struct {
 	heartbeatInterval time.Duration // unexported; tests may set (default 5s)
 	sampler           Sampler       // nil -> placeholder metrics in heartbeats
 	loadedModels      func() []string
+	version           string
 }
 
 // identity returns a copy of the current worker identity. The command channel
@@ -104,6 +105,12 @@ func (c *Client) SetSampler(s Sampler) {
 // models llama-server is actually serving.
 func (c *Client) SetLoadedModels(f func() []string) {
 	c.loadedModels = f
+}
+
+// SetVersion records the build version sent in every heartbeat. It is set from
+// the -ldflags value by cmd/agent.
+func (c *Client) SetVersion(v string) {
+	c.version = v
 }
 
 // currentModels returns a non-nil snapshot for the heartbeat. Tests can read
@@ -305,7 +312,7 @@ func (c *Client) Run(ctx context.Context, token string, s specs.Specs) {
 				WorkerID:          id.WorkerID,
 				Seq:               seq,
 				SentAt:            time.Now(),
-				AgentVersion:      "",
+				AgentVersion:      c.version,
 				CPUPercent:        snap.CPUPercent,
 				RAMTotalBytes:     snap.RAMTotalBytes,
 				RAMAvailableBytes: snap.RAMAvailableBytes,

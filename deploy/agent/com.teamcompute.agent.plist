@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.teamcompute.agent</string>
+
+  <!-- Installed in ~/Library/LaunchAgents, so it runs as the logged-in user,
+       never as root. Replace YOUR_USER. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node-agent</string>
+    <string>-data-dir</string>
+    <string>/Users/YOUR_USER/.config/team-compute-agent</string>
+    <string>-llama-server</string>
+    <string>/usr/local/bin/llama-server</string>
+  </array>
+
+  <!-- Keep this file mode 0600; it contains the join token. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TC_COORDINATOR</key>
+    <string>http://192.168.1.50:9090</string>
+    <key>TC_TOKEN</key>
+    <string>PASTE_JOIN_TOKEN_HERE</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USER/Library/Logs/team-compute-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USER/Library/Logs/team-compute-agent.log</string>
+</dict>
+</plist>
