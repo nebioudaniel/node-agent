@@ -11,3 +11,6 @@ bin/
 # model files and model storage
 *.gguf
 models/
+
+# local stack secrets (never commit real values)
+/deploy/.env

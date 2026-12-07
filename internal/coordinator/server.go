@@ -264,6 +264,21 @@ type adminLoginRequest struct {
 	Password string `json:"password"`
 }
 
+// requestIsHTTPS reports whether the request reached us over TLS, either
+// directly (r.TLS) or through a reverse proxy that sets X-Forwarded-Proto.
+// Only the first comma-separated value is considered, which matches proxies
+// that append to an existing header.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
 // handleAdminLogin verifies {"password":"..."} against the bcrypt hash and, on
 // success, sets an HttpOnly, SameSite=Lax session cookie. Every failed attempt
 // returns the same 401 message after a small delay. The password, hash, and
@@ -302,8 +317,13 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Expires:  expiresAt,
-		MaxAge:   int(adminSessionTTL / time.Second),
+		// Secure only when the browser really used HTTPS (direct TLS or a
+		// TLS-terminating proxy setting X-Forwarded-Proto). Setting it on
+		// plain HTTP would make the cookie unusable; omitting it on HTTPS
+		// would let it travel over a downgraded connection.
+		Secure:  requestIsHTTPS(r),
+		Expires: expiresAt,
+		MaxAge:  int(adminSessionTTL / time.Second),
 	})
 
 	w.Header().Set("Content-Type", "application/json")
