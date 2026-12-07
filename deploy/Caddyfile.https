@@ -1,0 +1,33 @@
+# HTTPS mode using Caddy's local CA.
+#
+# Set TC_SITE_ADDR to the address agents and browsers use, for example
+#   TC_SITE_ADDR=https://192.168.1.50
+#   TC_SITE_PORT=443
+#   TC_SITE_INTERNAL_PORT=443
+#   TC_COORDINATOR_BIND=127.0.0.1
+#
+# The device that talks to Caddy must trust Caddy's local root CA:
+#   docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt
+# then either import caddy-root.crt into the OS trust store, or for the Go
+# agent on Linux/macOS run it with SSL_CERT_FILE=/path/to/caddy-root.crt.
+# Browsers show a warning until the root is trusted.
+{$TC_SITE_ADDR:https://localhost} {
+	tls internal
+	encode zstd gzip
+
+	handle_path /api/* {
+		reverse_proxy coordinator:9090 {
+			flush_interval -1
+		}
+	}
+
+	handle /v1/* {
+		reverse_proxy coordinator:9090 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
