@@ -68,7 +68,7 @@ func newChatEnv(t *testing.T) *chatEnv {
 		t.Fatalf("add model: %v", err)
 	}
 
-	admin, cookie := testAdmin(t)
+	users, sessions, cookie := newTestAuth(t)
 	gw := NewGateway(nil)
 	gw.pingFor = time.Hour
 	ws := newFakeWS()
@@ -76,7 +76,7 @@ func newChatEnv(t *testing.T) *chatEnv {
 
 	tasks := store.NewMemoryTaskStore()
 	streams := NewTaskStreams()
-	h := NewHandlerWithGateway(reg, NewTokenStore(nil), admin, models, gw,
+	h := NewHandlerWithGateway(reg, NewTokenStore(nil), users, sessions, models, gw,
 		WithTasks(tasks), WithStreams(streams), WithChatTimeout(time.Second),
 		WithPublicURL("http://coordinator.test"))
 

@@ -82,23 +82,57 @@ func main() {
 		slog.Warn("DATABASE_URL is not set; using in-memory storage")
 	}
 
-	// TC_ADMIN_PASSWORD protects the admin endpoints. It is hashed with bcrypt
-	// at startup and only the hash is kept in memory. If it is unset or empty,
-	// every admin login is refused; an empty password is never "no auth".
+	// Users and sessions replace the single-password AdminAuth. When a
+	// database is configured, users and sessions are persisted there so a
+	// coordinator restart does not log everyone out.
+	var users coordinator.UserStore
+	var sessions coordinator.SessionStore
+	if pg, ok := modelStore.(*store.Postgres); ok {
+		users = coordinator.NewPostgresUserStore(pg)
+		sessions = coordinator.NewPostgresSessionStore(pg)
+	} else {
+		users = coordinator.NewMemoryUserStore()
+		sessions = coordinator.NewMemorySessionStore()
+	}
+
+	// Seed the first admin from TC_ADMIN_PASSWORD only when no users exist.
 	adminPassword := os.Getenv("TC_ADMIN_PASSWORD")
-	if adminPassword == "" {
+	adminEmail := os.Getenv("TC_ADMIN_EMAIL")
+	if adminEmail == "" {
+		adminEmail = "admin@localhost"
+	}
+	if adminPassword != "" {
+		count, err := users.CountUsers(ctx)
+		if err != nil {
+			slog.Error("count users failed", "err", err)
+			os.Exit(1)
+		}
+		if count == 0 {
+			hash, err := coordinator.HashPassword(adminPassword)
+			if err != nil {
+				slog.Error("hash admin password failed", "err", err)
+				os.Exit(1)
+			}
+			if _, err := users.CreateUser(ctx, adminEmail, hash, coordinator.RoleAdmin); err != nil {
+				slog.Error("seed first admin failed", "err", err)
+				os.Exit(1)
+			}
+			slog.Info("seeded first admin user", "email", adminEmail)
+		}
+	} else {
 		slog.Warn("TC_ADMIN_PASSWORD is empty; admin login is disabled")
 	}
-	admin := coordinator.NewAdminAuth(nil, adminPassword)
+
+	rateLimiter := coordinator.NewRateLimiter(10, time.Minute)
 
 	gateway := coordinator.NewGateway(slog.Default())
 	streams := coordinator.NewTaskStreams()
 	srv := &http.Server{
 		Addr: *addr,
-		Handler: coordinator.NewHandlerWithGateway(reg, tokens, admin,
+		Handler: coordinator.NewHandlerWithGateway(reg, tokens, users, sessions,
 			coordinator.NewModelService(modelStore, *modelsDir), gateway,
-			coordinator.WithPublicURL(*publicURL), coordinator.WithTasks(taskStore),
-			coordinator.WithStreams(streams)),
+			coordinator.WithPublicURL(*publicURL), coordinator.WithRateLimiter(rateLimiter),
+			coordinator.WithTasks(taskStore), coordinator.WithStreams(streams)),
 	}
 
 	// Sweeper logs status transitions. Status itself is computed on read.

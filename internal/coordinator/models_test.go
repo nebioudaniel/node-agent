@@ -39,14 +39,14 @@ func newModelEnv(t *testing.T) *modelEnv {
 	}
 	sum := sha256.Sum256(content)
 
-	admin, cookie := testAdmin(t)
+	users, sessions, cookie := newTestAuth(t)
 	reg := registry.New(nil)
 	if err := reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil,
 		hexHash(modelTestSecret)); err != nil {
 		t.Fatalf("register worker: %v", err)
 	}
 
-	h := NewHandlerWithModels(reg, NewTokenStore(nil), admin,
+	h := NewHandlerWithModels(reg, NewTokenStore(nil), users, sessions,
 		NewModelService(store.NewMemoryModelStore(), dir))
 
 	return &modelEnv{

@@ -15,7 +15,7 @@ import (
 // leak registry or model state.
 func TestHealthzIsOpenAndExposesNoData(t *testing.T) {
 	reg := registry.New(nil)
-	srv := httptest.NewServer(NewHandler(reg, NewTokenStore(nil), NewAdminAuth(nil, "secret")))
+	srv := httptest.NewServer(NewHandler(reg, NewTokenStore(nil), NewMemoryUserStore(), NewMemorySessionStore()))
 	defer srv.Close()
 
 	resp, err := http.Get(srv.URL + "/healthz")
