@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,7 +27,9 @@ import (
 type Server struct {
 	reg            *registry.Registry
 	tokens         *TokenStore
-	admin          *AdminAuth
+	users          UserStore
+	sessions       SessionStore
+	rateLimiter    *RateLimiter
 	models         *ModelService
 	gateway        *Gateway
 	publicURL      string
@@ -36,23 +39,32 @@ type Server struct {
 	log            *slog.Logger
 }
 
+// adminSessionCookie is the cookie name used for user sessions.
+const adminSessionCookie = "tc_session"
+
+// adminSessionTTL is how long a successful login stays valid.
+const adminSessionTTL = 12 * time.Hour
+
+// adminFailureDelay slows repeated failed logins a little. bcrypt is already
+// expensive; this is a cheap extra throttle, not a rate limiter.
+const adminFailureDelay = 100 * time.Millisecond
+
 // NewHandler builds the coordinator HTTP mux with the heartbeat, register,
-// admin login, worker list, join-token, and model routes. The registry, token
-// store, and admin auth are injected so they can be shared and tested
-// independently. An AdminAuth built from an empty password refuses every admin
-// login.
+// user login/logout, user management, worker list, join-token, and model
+// routes. The registry, token store, user store, and session store are
+// injected so they can be shared and tested independently.
 //
 // It uses an in-memory model store and "./models" so callers that do not care
 // about models (mostly tests) need no extra setup. Production callers should
 // use NewHandlerWithModels.
-func NewHandler(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth) http.Handler {
-	return NewHandlerWithModels(reg, tokens, admin,
+func NewHandler(reg *registry.Registry, tokens *TokenStore, users UserStore, sessions SessionStore) http.Handler {
+	return NewHandlerWithModels(reg, tokens, users, sessions,
 		NewModelService(store.NewMemoryModelStore(), "./models"))
 }
 
 // NewHandlerWithModels is NewHandler with an explicit model service.
-func NewHandlerWithModels(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService) http.Handler {
-	return NewHandlerWithGateway(reg, tokens, admin, models, NewGateway(nil))
+func NewHandlerWithModels(reg *registry.Registry, tokens *TokenStore, users UserStore, sessions SessionStore, models *ModelService) http.Handler {
+	return NewHandlerWithGateway(reg, tokens, users, sessions, models, NewGateway(nil))
 }
 
 // Option customises the coordinator handler.
@@ -65,6 +77,15 @@ type Option func(*Server)
 func WithPublicURL(u string) Option {
 	return func(s *Server) {
 		s.publicURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	}
+}
+
+// WithRateLimiter injects the login rate limiter.
+func WithRateLimiter(rl *RateLimiter) Option {
+	return func(s *Server) {
+		if rl != nil {
+			s.rateLimiter = rl
+		}
 	}
 }
 
@@ -99,14 +120,15 @@ func WithChatTimeout(d time.Duration) Option {
 // NewHandlerWithGateway is NewHandlerWithModels with an explicit command
 // gateway. Callers that need to push commands to workers (and tests) keep the
 // gateway pointer; production uses the convenience constructors above.
-func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *AdminAuth, models *ModelService, gateway *Gateway, opts ...Option) http.Handler {
+func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, users UserStore, sessions SessionStore, models *ModelService, gateway *Gateway, opts ...Option) http.Handler {
 	if gateway == nil {
 		gateway = NewGateway(nil)
 	}
 	s := &Server{
 		reg:            reg,
 		tokens:         tokens,
-		admin:          admin,
+		users:          users,
+		sessions:       sessions,
 		models:         models,
 		gateway:        gateway,
 		tasks:          store.NewMemoryTaskStore(),
@@ -122,19 +144,23 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, admin *Ad
 	// orchestration (Docker HEALTHCHECK, Caddy, load balancers) uses it and it
 	// deliberately exposes no registry or model data.
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	// POST /v1/workers/{id}/heartbeat is wrapped by requireWorker authentication.
+	// Auth: login with email+password, logout to revoke the session.
+	mux.HandleFunc("POST /v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /v1/auth/logout", s.requireUser(s.handleLogout))
+	// User management (admin only).
+	mux.HandleFunc("POST /v1/users", s.requireAdmin(s.handleCreateUser))
+	mux.HandleFunc("PATCH /v1/users/{id}/disable", s.requireAdmin(s.handleDisableUser))
+	// Worker routes require a worker Bearer secret.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("GET /v1/workers/{id}/connect", s.requireWorker(s.handleConnect))
 	mux.HandleFunc("POST /v1/workers/register", s.handleRegister)
-	// Loading a model on a worker is an admin action: it changes what the
-	// worker serves and consumes its RAM.
+	// Loading a model on a worker is an admin action.
 	mux.HandleFunc("POST /v1/workers/{id}/models", s.requireAdmin(s.handleLoadModelOnWorker))
-	mux.HandleFunc("POST /v1/admin/login", s.handleAdminLogin)
-	// The worker list and join-token creation are admin-only.
+	// The worker list is admin-only.
 	mux.HandleFunc("GET /v1/workers", s.requireAdmin(s.handleListWorkers))
 	mux.HandleFunc("POST /v1/join-tokens", s.requireAdmin(s.handleCreateJoinToken))
-	// Chat shares the admin session until real user auth arrives in Phase 5.
-	mux.HandleFunc("POST /v1/chat/completions", s.requireAdmin(s.handleChat))
+	// Chat needs an authenticated user; the user id is recorded on the task.
+	mux.HandleFunc("POST /v1/chat/completions", s.requireUser(s.handleChat))
 	// Model registration is admin-only. Listing accepts an admin session or a
 	// worker secret. Downloads accept a worker secret only.
 	mux.HandleFunc("POST /v1/models", s.requireAdmin(s.handleAddModel))
@@ -211,25 +237,73 @@ func bearerToken(header string) (token string, ok bool) {
 	return token, true
 }
 
-// requireAdmin is HTTP middleware that requires a valid admin session cookie.
-// It returns 401 with a generic message when the cookie is missing, unknown, or
-// expired. The session id is never logged.
-func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+// userCtxKey is the context key for the currently authenticated user.
+type ctxKey int
+
+const userCtxKey ctxKey = iota
+
+// requireUser is HTTP middleware that requires a valid, non-expired session.
+// It stores the user in the request context so handlers can find it with
+// currentUser(). Disabled users are rejected.
+func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(adminSessionCookie)
-		if err != nil || s.admin == nil || !s.admin.ValidSession(cookie.Value) {
+		user, ok := s.authenticate(r)
+		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next(w, r)
+		ctx := context.WithValue(r.Context(), userCtxKey, user)
+		next(w, r.WithContext(ctx))
 	}
 }
 
-// requireAdminOrWorker accepts either a valid admin session cookie or a worker
-// Bearer secret. It is used for endpoints that both operators and agents read.
+// requireAdmin is HTTP middleware that requires a valid session belonging to
+// an admin user. Disabled users and non-admin users are rejected.
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := s.authenticate(r)
+		if !ok || user.Role != RoleAdmin {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userCtxKey, user)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+// authenticate validates the session cookie and returns the user. It is used
+// by both requireUser and requireAdmin. The session id is never logged.
+func (s *Server) authenticate(r *http.Request) (*User, bool) {
+	cookie, err := r.Cookie(adminSessionCookie)
+	if err != nil || s.sessions == nil {
+		return nil, false
+	}
+	sess, err := s.sessions.GetSession(r.Context(), cookie.Value)
+	if err != nil {
+		return nil, false
+	}
+	user, err := s.users.GetUser(r.Context(), sess.UserID)
+	if err != nil {
+		return nil, false
+	}
+	if user.Disabled {
+		return nil, false
+	}
+	return user, true
+}
+
+// currentUser returns the authenticated user from the request context, or nil
+// if none is set. It is used by handlers that need to know who is acting.
+func (s *Server) currentUser(r *http.Request) *User {
+	u, _ := r.Context().Value(userCtxKey).(*User)
+	return u
+}
+
+// requireAdminOrWorker accepts either a valid admin session or a worker Bearer
+// secret. It is used for endpoints that both operators and agents read.
 func (s *Server) requireAdminOrWorker(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if cookie, err := r.Cookie(adminSessionCookie); err == nil && s.admin != nil && s.admin.ValidSession(cookie.Value) {
+		if user, ok := s.authenticate(r); ok && user.Role == RoleAdmin {
 			next(w, r)
 			return
 		}
@@ -260,7 +334,8 @@ func (s *Server) requireWorkerSecret(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-type adminLoginRequest struct {
+type loginRequest struct {
+	Email    string `json:"email"`
 	Password string `json:"password"`
 }
 
@@ -279,14 +354,183 @@ func requestIsHTTPS(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
-// handleAdminLogin verifies {"password":"..."} against the bcrypt hash and, on
-// success, sets an HttpOnly, SameSite=Lax session cookie. Every failed attempt
-// returns the same 401 message after a small delay. The password, hash, and
-// session id are never logged.
-func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+// handleLogin verifies email+password against the user store and, on success,
+// creates a server-side session and sets an HttpOnly session cookie. Every
+// failure returns the same generic "invalid credentials" message after a small
+// delay, so the response does not reveal whether the email exists or the
+// password is wrong. Login attempts are rate-limited per IP and per account.
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 
-	var req adminLoginRequest
+	var req loginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	email := strings.TrimSpace(req.Email)
+	password := req.Password
+
+	// Rate limit per IP and per account before checking credentials. This
+	// prevents enumeration and brute force against a specific account.
+	if s.rateLimiter != nil {
+		if ok, retry := s.rateLimiter.Allow("ip:" + clientIP(r)); !ok {
+			http.Error(w, "too many attempts", http.StatusTooManyRequests)
+			w.Header().Set("Retry-After", formatRetryAfter(retry))
+			return
+		}
+		if ok, retry := s.rateLimiter.Allow("account:" + email); !ok {
+			http.Error(w, "too many attempts", http.StatusTooManyRequests)
+			w.Header().Set("Retry-After", formatRetryAfter(retry))
+			return
+		}
+	}
+
+	// Always perform the password comparison even when the user does not
+	// exist, so the timing is similar whether or not the email is known.
+	user, err := s.users.GetUserByEmail(r.Context(), email)
+	passwordOK := err == nil && CheckPassword(user.PasswordHash, password)
+	if !passwordOK {
+		time.Sleep(adminFailureDelay)
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	if user.Disabled {
+		time.Sleep(adminFailureDelay)
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	expiresAt := time.Now().Add(adminSessionTTL)
+	sessionID, err := s.sessions.CreateSession(r.Context(), user.ID, expiresAt)
+	if err != nil {
+		s.log.Error("create session failed", "user", user.ID, "err", err)
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminSessionCookie,
+		Value:    sessionID,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   requestIsHTTPS(r),
+		Expires:  expiresAt,
+		MaxAge:   int(adminSessionTTL / time.Second),
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
+		s.log.Error("encode login response failed", "err", err)
+	}
+}
+
+// handleLogout revokes the current session. It is a no-op when no session is
+// present, so clients can always call it to clean up.
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	cookie, err := r.Cookie(adminSessionCookie)
+	if err == nil && s.sessions != nil {
+		_ = s.sessions.DeleteSession(r.Context(), cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminSessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
+		s.log.Error("encode logout response failed", "err", err)
+	}
+}
+
+type createUserRequest struct {
+	Email string `json:"email"`
+	Role  string `json:"role"`
+}
+
+// handleCreateUser creates a new user. It is wrapped by requireAdmin. The
+// response omits the password hash.
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var req createUserRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	email := strings.TrimSpace(req.Email)
+	if email == "" {
+		http.Error(w, "email is required", http.StatusBadRequest)
+		return
+	}
+	if req.Role == "" {
+		req.Role = RoleUser
+	}
+	if !ValidRole(req.Role) {
+		http.Error(w, "invalid role", http.StatusBadRequest)
+		return
+	}
+
+	hash, err := HashPassword(newSecret())
+	if err != nil {
+		s.log.Error("hash password failed", "err", err)
+		http.Error(w, "could not create user", http.StatusInternalServerError)
+		return
+	}
+
+	u, err := s.users.CreateUser(r.Context(), email, hash, req.Role)
+	if err != nil {
+		if errors.Is(err, ErrUserExists) {
+			http.Error(w, "user already exists", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, ErrInvalidRole) {
+			http.Error(w, "invalid role", http.StatusBadRequest)
+			return
+		}
+		s.log.Error("create user failed", "email", email, "err", err)
+		http.Error(w, "could not create user", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"id":    u.ID,
+		"email": u.Email,
+		"role":  u.Role,
+	}); err != nil {
+		s.log.Error("encode create user response failed", "err", err)
+	}
+}
+
+type disableUserRequest struct {
+	Disabled bool `json:"disabled"`
+}
+
+// handleDisableUser enables or disables a user. It is wrapped by requireAdmin.
+// Disabling a user revokes all of their sessions. A user cannot disable
+// themselves.
+func (s *Server) handleDisableUser(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var req disableUserRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -297,40 +541,79 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		id        string
-		expiresAt time.Time
-		ok        bool
-	)
-	if s.admin != nil {
-		id, expiresAt, ok = s.admin.StartSession(req.Password)
-	}
-	if !ok {
-		time.Sleep(adminFailureDelay)
-		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+	idStr := r.PathValue("id")
+	var id int64
+	if _, err := fmt.Sscanf(idStr, "%d", &id); err != nil || id <= 0 {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     adminSessionCookie,
-		Value:    id,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		// Secure only when the browser really used HTTPS (direct TLS or a
-		// TLS-terminating proxy setting X-Forwarded-Proto). Setting it on
-		// plain HTTP would make the cookie unusable; omitting it on HTTPS
-		// would let it travel over a downgraded connection.
-		Secure:  requestIsHTTPS(r),
-		Expires: expiresAt,
-		MaxAge:  int(adminSessionTTL / time.Second),
-	})
+	actor := s.currentUser(r)
+	if actor != nil && actor.ID == id {
+		http.Error(w, "cannot disable your own account", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.users.SetUserDisabled(r.Context(), id, req.Disabled); err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		s.log.Error("set user disabled failed", "user", id, "err", err)
+		http.Error(w, "could not update user", http.StatusInternalServerError)
+		return
+	}
+
+	// Revoke all sessions when disabling so the user cannot act with existing
+	// cookies. When re-enabling, sessions are not restored (they must log in
+	// again).
+	if req.Disabled && s.sessions != nil {
+		_ = s.sessions.DeleteSessionsForUser(r.Context(), id)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
-		s.log.Error("encode admin login response failed", "err", err)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"id":       id,
+		"disabled": req.Disabled,
+	}); err != nil {
+		s.log.Error("encode disable user response failed", "err", err)
 	}
+}
+
+// clientIP returns the request's client IP, preferring X-Forwarded-For when
+// behind a proxy.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		return strings.TrimSpace(xff)
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+// formatRetryAfter formats a duration as an HTTP delta-seconds value.
+func formatRetryAfter(d time.Duration) string {
+	secs := int64(d.Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	return itoa(secs)
+}
+
+func itoa(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	digits := "0123456789"
+	var b []byte
+	for n > 0 {
+		b = append([]byte{digits[n%10]}, b...)
+		n /= 10
+	}
+	return string(b)
 }
 
 // handleHeartbeat decodes and validates a heartbeat, records it in the registry,

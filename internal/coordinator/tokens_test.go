@@ -200,20 +200,29 @@ func TestCreateJoinTokenEndpointAuth(t *testing.T) {
 	const password = "admin-secret"
 	body := `{"ttl_seconds":3600,"max_uses":1,"labels":{"pool":"gpu"}}`
 
-	// newServer builds a handler with a fresh admin store. The returned cookie is
+	// newServer builds a handler with a fresh user store. The returned cookie is
 	// only set when valid is true.
 	newServer := func(t *testing.T, valid bool) (http.Handler, *http.Cookie) {
 		t.Helper()
-		admin := fastAdminAuth(nil, password)
+		users := NewMemoryUserStore()
+		sessions := NewMemorySessionStore()
+		hash, err := HashPassword(password)
+		if err != nil {
+			t.Fatalf("hash password: %v", err)
+		}
+		user, err := users.CreateUser(context.Background(), "user@example.com", hash, RoleAdmin)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
 		var cookie *http.Cookie
 		if valid {
-			id, _, ok := admin.StartSession(password)
-			if !ok {
-				t.Fatal("StartSession with the configured password failed")
+			sessID, err := sessions.CreateSession(context.Background(), user.ID, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatalf("create session: %v", err)
 			}
-			cookie = &http.Cookie{Name: adminSessionCookie, Value: id}
+			cookie = &http.Cookie{Name: adminSessionCookie, Value: sessID}
 		}
-		return NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), admin), cookie
+		return NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), users, sessions), cookie
 	}
 
 	tests := []struct {
@@ -249,13 +258,14 @@ func TestCreateJoinTokenEndpointAuth(t *testing.T) {
 		})
 	}
 
-	// An unset admin password must refuse every login, so no session can ever be
-	// minted and the token endpoint stays closed.
-	t.Run("empty configured password refuses login", func(t *testing.T) {
-		admin := NewAdminAuth(nil, "")
-		h := NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), admin)
+	// With no users in the store, no session can ever be minted and the token
+	// endpoint stays closed.
+	t.Run("empty store refuses login", func(t *testing.T) {
+		users := NewMemoryUserStore()
+		sessions := NewMemorySessionStore()
+		h := NewHandler(registry.New(nil), NewTokenStore(newFakeClock().Now), users, sessions)
 
-		loginReq := httptest.NewRequest(http.MethodPost, "/v1/admin/login", strings.NewReader(`{"password":""}`))
+		loginReq := httptest.NewRequest(http.MethodPost, "/v1/auth/login", strings.NewReader(`{"email":"x@example.com","password":""}`))
 		loginRec := httptest.NewRecorder()
 		h.ServeHTTP(loginRec, loginReq)
 		if loginRec.Code != http.StatusUnauthorized {
@@ -270,12 +280,12 @@ func TestCreateJoinTokenEndpointAuth(t *testing.T) {
 func TestCreateJoinTokenEndpointResponse(t *testing.T) {
 	clock := newFakeClock()
 	store := NewTokenStore(clock.Now)
-	admin := fastAdminAuth(nil, "admin-secret")
-	sessionID, _, ok := admin.StartSession("admin-secret")
-	if !ok {
-		t.Fatal("StartSession failed")
-	}
-	h := NewHandler(registry.New(nil), store, admin)
+	users := NewMemoryUserStore()
+	sessions := NewMemorySessionStore()
+	hash, _ := HashPassword("admin-secret")
+	user, _ := users.CreateUser(context.Background(), "admin@example.com", hash, RoleAdmin)
+	sessionID, _ := sessions.CreateSession(context.Background(), user.ID, time.Now().Add(time.Hour))
+	h := NewHandler(registry.New(nil), store, users, sessions)
 
 	body := `{"ttl_seconds":3600,"max_uses":3,"labels":{"pool":"gpu"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/join-tokens", strings.NewReader(body))
@@ -313,12 +323,12 @@ func TestCreateJoinTokenEndpointResponse(t *testing.T) {
 
 func TestCreateJoinTokenEndpointBodyTooLarge(t *testing.T) {
 	store := NewTokenStore(newFakeClock().Now)
-	admin := fastAdminAuth(nil, "admin-secret")
-	sessionID, _, ok := admin.StartSession("admin-secret")
-	if !ok {
-		t.Fatal("StartSession failed")
-	}
-	h := NewHandler(registry.New(nil), store, admin)
+	users := NewMemoryUserStore()
+	sessions := NewMemorySessionStore()
+	hash, _ := HashPassword("admin-secret")
+	user, _ := users.CreateUser(context.Background(), "admin@example.com", hash, RoleAdmin)
+	sessionID, _ := sessions.CreateSession(context.Background(), user.ID, time.Now().Add(time.Hour))
+	h := NewHandler(registry.New(nil), store, users, sessions)
 
 	large := `{"ttl_seconds":3600,"max_uses":1,"labels":{"x":"` + strings.Repeat("a", 1<<20) + `"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/join-tokens", strings.NewReader(large))
@@ -339,8 +349,8 @@ func TestRegisterAppliesTokenLabelsToList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	admin, adminCookie := testAdmin(t)
-	h := NewHandler(reg, store, admin)
+	users, sessions, adminCookie := newTestAuth(t)
+	h := NewHandler(reg, store, users, sessions)
 
 	specsJSON := `{"hostname":"test-machine","os":"darwin","arch":"amd64","cpu":"Test CPU","cores":4,"total_ram":8000000000}`
 	regReq := httptest.NewRequest(http.MethodPost, "/v1/workers/register",

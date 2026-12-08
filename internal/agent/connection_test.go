@@ -53,7 +53,7 @@ func waitUntil(t *testing.T, timeout time.Duration, what string, ok func() bool)
 func startCoordinator(t *testing.T, reg *registry.Registry, gw *coordinator.Gateway, ln net.Listener) *http.Server {
 	t.Helper()
 	models := coordinator.NewModelService(store.NewMemoryModelStore(), t.TempDir())
-	h := coordinator.NewHandlerWithGateway(reg, coordinator.NewTokenStore(nil), coordinator.NewAdminAuth(nil, ""), models, gw)
+	h := coordinator.NewHandlerWithGateway(reg, coordinator.NewTokenStore(nil), coordinator.NewMemoryUserStore(), coordinator.NewMemorySessionStore(), models, gw)
 	srv := &http.Server{Handler: h}
 	go func() {
 		_ = srv.Serve(ln)

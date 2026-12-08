@@ -374,8 +374,8 @@ func TestHandleHeartbeatFullFlow(t *testing.T) {
 	reg := registry.New(nil)
 	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	admin, adminCookie := testAdmin(t)
-	h := NewHandler(reg, NewTokenStore(nil), admin) // full mux with requireWorker + routes
+	users, sessions, adminCookie := newTestAuth(t)
+	h := NewHandler(reg, NewTokenStore(nil), users, sessions) // full mux with requireWorker + routes
 
 	// Valid authenticated heartbeat through the real route.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -498,8 +498,8 @@ func TestWorkerStatusWithFakeClock(t *testing.T) {
 	reg := registry.New(now)
 	reg.Register("wrk_test", "host-a", "darwin", "amd64", "", 4, 8_000_000_000, nil, hexHash("s3cret"))
 
-	admin, adminCookie := testAdmin(t)
-	h := NewHandler(reg, NewTokenStore(nil), admin)
+	users, sessions, adminCookie := newTestAuth(t)
+	h := NewHandler(reg, NewTokenStore(nil), users, sessions)
 
 	// Send a heartbeat to stamp LastSeen at current time.
 	body := `{"worker_id":"wrk_test","seq":1,"agent_version":"0.1.0","cpu_percent":5,"ram_total_bytes":8000000000,"ram_available_bytes":4000000000,"active_tasks":0,"loaded_models":[]}`
@@ -552,8 +552,8 @@ func TestCPUModelIsString(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create join token: %v", err)
 	}
-	admin, adminCookie := testAdmin(t)
-	h := NewHandler(reg, store, admin)
+	users, sessions, adminCookie := newTestAuth(t)
+	h := NewHandler(reg, store, users, sessions)
 
 	// Register with real specs, CPU model "Test CPU".
 	specsJSON := `{"hostname":"test-machine","os":"darwin","arch":"amd64","cpu":"Test CPU","cores":4,"total_ram":8000000000}`

@@ -1,15 +1,32 @@
 package coordinator
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"node-agent/internal/coordinator/registry"
 )
 
-func TestAdminCookieSecureOnlyOverHTTPS(t *testing.T) {
+// TestAuthCookieSecureOnlyOverHTTPS verifies the session cookie Secure flag is
+// set only over TLS or X-Forwarded-Proto=https.
+func TestAuthCookieSecureOnlyOverHTTPS(t *testing.T) {
+	users := NewMemoryUserStore()
+	sessions := NewMemorySessionStore()
+
+	hash, err := HashPassword("secret")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	adminUser, err := users.CreateUser(context.Background(), "admin@example.com", hash, RoleAdmin)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	_, err = sessions.CreateSession(context.Background(), adminUser.ID, time.Now().Add(adminSessionTTL))
+
 	tests := []struct {
 		name       string
 		proto      string
@@ -23,9 +40,10 @@ func TestAdminCookieSecureOnlyOverHTTPS(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			h := NewHandler(registry.New(nil), NewTokenStore(nil), NewAdminAuth(nil, "secret"))
-			req := httptest.NewRequest(http.MethodPost, "/v1/admin/login", strings.NewReader(`{"password":"secret"}`))
+		t.Run("login "+tc.name, func(t *testing.T) {
+			h := NewHandler(registry.New(nil), NewTokenStore(nil), users, sessions)
+			req := httptest.NewRequest(http.MethodPost, "/v1/auth/login",
+				strings.NewReader(`{"email":"admin@example.com","password":"secret"}`))
 			if tc.proto != "" {
 				req.Header.Set("X-Forwarded-Proto", tc.proto)
 			}

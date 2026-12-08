@@ -30,6 +30,11 @@ func NewPostgres(pool *pgxpool.Pool) *Postgres {
 	return &Postgres{pool: pool}
 }
 
+// Pool returns the underlying pgx pool.
+func (p *Postgres) Pool() *pgxpool.Pool {
+	return p.pool
+}
+
 // Migrate applies the embedded Goose migrations. It is safe to call on every
 // coordinator startup.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {

@@ -28,7 +28,7 @@ func newWSTestServer(t *testing.T) (*registry.Registry, *Gateway, *httptest.Serv
 
 	gw := NewGateway(nil)
 	models := NewModelService(store.NewMemoryModelStore(), t.TempDir())
-	srv := httptest.NewServer(NewHandlerWithGateway(reg, NewTokenStore(nil), NewAdminAuth(nil, ""), models, gw))
+	srv := httptest.NewServer(NewHandlerWithGateway(reg, NewTokenStore(nil), NewMemoryUserStore(), NewMemorySessionStore(), models, gw))
 	t.Cleanup(func() {
 		gw.CloseAll()
 		srv.Close()
