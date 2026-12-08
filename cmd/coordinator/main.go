@@ -125,6 +125,13 @@ func main() {
 
 	rateLimiter := coordinator.NewRateLimiter(10, time.Minute)
 
+	var quota coordinator.QuotaStore
+	if pg, ok := modelStore.(*store.Postgres); ok {
+		quota = coordinator.NewPostgresQuotaStore(pg, taskStore)
+	} else {
+		quota = coordinator.NewMemoryQuotaStore()
+	}
+
 	gateway := coordinator.NewGateway(slog.Default())
 	streams := coordinator.NewTaskStreams()
 	srv := &http.Server{
@@ -132,6 +139,7 @@ func main() {
 		Handler: coordinator.NewHandlerWithGateway(reg, tokens, users, sessions,
 			coordinator.NewModelService(modelStore, *modelsDir), gateway,
 			coordinator.WithPublicURL(*publicURL), coordinator.WithRateLimiter(rateLimiter),
+			coordinator.WithQuota(quota),
 			coordinator.WithTasks(taskStore), coordinator.WithStreams(streams)),
 	}
 

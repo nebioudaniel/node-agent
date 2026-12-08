@@ -38,6 +38,8 @@ This directory contains educational explanations for each implementation task in
 | `task-030` | Full acceptance test, Phases 0–4 | Acceptance | [task-030-acceptance-test.md](./task-030-acceptance-test.md) |
 | `task-031` | Full acceptance test, Phases 0–4 (re-run; honest PASS/FAIL/NOT RUN) | Acceptance | [task-031-acceptance-test.md](./task-031-acceptance-test.md) |
 | `task-032` | Phase 5A: deploy and install (images, Compose+Caddy, agent cross-builds, service files, docs, smoke.sh) | Phase 5A | [task-032-agent-install.md](./task-032-agent-install.md) |
+| `task-033` | Phase 5B.1: users, roles, and sessions (UserStore/SessionStore, requireUser/requireAdmin, rate-limited login, Postgres sessions) | Phase 5B | [task-033-users-roles-sessions.md](./task-033-users-roles-sessions.md) |
+| `task-034` | Phase 5B.2: quotas (per-user daily token limit, max concurrent tasks, global max_tokens cap, admin quota endpoints) | Phase 5B | [task-034-quotas.md](./task-034-quotas.md) |
 
 ## Conventions
 

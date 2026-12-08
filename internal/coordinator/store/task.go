@@ -22,6 +22,7 @@ type Task struct {
 }
 
 var ErrTaskConflict = errors.New("task status conflict")
+var ErrTaskNotFound = errors.New("task not found")
 
 func CanTransition(from, to string) bool {
 	switch from {
@@ -47,6 +48,7 @@ type TaskStore interface {
 	// still assigned are retried by the chat handler instead.
 	FailRunningTasksOfWorker(ctx context.Context, workerID, reason string) error
 	ListRunning(ctx context.Context) ([]Task, error)
+	GetTask(ctx context.Context, id string) (Task, error)
 }
 
 type MemoryTaskStore struct {
@@ -161,6 +163,16 @@ func (m *MemoryTaskStore) FailRunningTasksOfWorker(_ context.Context, workerID, 
 		}
 	}
 	return nil
+}
+
+func (m *MemoryTaskStore) GetTask(_ context.Context, id string) (Task, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t, ok := m.tasks[id]
+	if !ok {
+		return Task{}, ErrTaskNotFound
+	}
+	return t, nil
 }
 
 func (m *MemoryTaskStore) ListRunning(_ context.Context) ([]Task, error) {
