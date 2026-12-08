@@ -40,6 +40,7 @@ This directory contains educational explanations for each implementation task in
 | `task-032` | Phase 5A: deploy and install (images, Compose+Caddy, agent cross-builds, service files, docs, smoke.sh) | Phase 5A | [task-032-agent-install.md](./task-032-agent-install.md) |
 | `task-033` | Phase 5B.1: users, roles, and sessions (UserStore/SessionStore, requireUser/requireAdmin, rate-limited login, Postgres sessions) | Phase 5B | [task-033-users-roles-sessions.md](./task-033-users-roles-sessions.md) |
 | `task-034` | Phase 5B.2: quotas (per-user daily token limit, max concurrent tasks, global max_tokens cap, admin quota endpoints) | Phase 5B | [task-034-quotas.md](./task-034-quotas.md) |
+| `task-035` | Two-PC test plan | Phase 4 verification | [task-035-two-pc-test.md](./task-035-two-pc-test.md) |
 
 ## Conventions
 
