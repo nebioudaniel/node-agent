@@ -374,6 +374,31 @@ func (p *Postgres) ListRunning(ctx context.Context) ([]Task, error) {
 	return out, rows.Err()
 }
 
+func (p *Postgres) GetTask(ctx context.Context, id string) (Task, error) {
+	var t Task
+	var uid *int64
+	var wid, errStr *string
+	var started, finished *time.Time
+	err := p.pool.QueryRow(ctx, `SELECT id,user_id,model,status,worker_id,created_at,started_at,finished_at,error,prompt_tokens,completion_tokens FROM tasks WHERE id = $1`, id).
+		Scan(&t.ID, &uid, &t.Model, &t.Status, &wid, &t.CreatedAt, &started, &finished, &errStr, &t.PromptTokens, &t.CompletionTokens)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Task{}, ErrTaskNotFound
+		}
+		return Task{}, err
+	}
+	t.UserID = uid
+	if wid != nil {
+		t.WorkerID = *wid
+	}
+	t.StartedAt = started
+	t.FinishedAt = finished
+	if errStr != nil {
+		t.Error = *errStr
+	}
+	return t, nil
+}
+
 func nilIfEmpty(s string) *string {
 	if s == "" {
 		return nil

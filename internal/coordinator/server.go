@@ -30,6 +30,7 @@ type Server struct {
 	users          UserStore
 	sessions       SessionStore
 	rateLimiter    *RateLimiter
+	quota          QuotaStore
 	models         *ModelService
 	gateway        *Gateway
 	publicURL      string
@@ -85,6 +86,15 @@ func WithRateLimiter(rl *RateLimiter) Option {
 	return func(s *Server) {
 		if rl != nil {
 			s.rateLimiter = rl
+		}
+	}
+}
+
+// WithQuota injects the quota store.
+func WithQuota(q QuotaStore) Option {
+	return func(s *Server) {
+		if q != nil {
+			s.quota = q
 		}
 	}
 }
@@ -150,6 +160,9 @@ func NewHandlerWithGateway(reg *registry.Registry, tokens *TokenStore, users Use
 	// User management (admin only).
 	mux.HandleFunc("POST /v1/users", s.requireAdmin(s.handleCreateUser))
 	mux.HandleFunc("PATCH /v1/users/{id}/disable", s.requireAdmin(s.handleDisableUser))
+	// User quotas (admin only).
+	mux.HandleFunc("GET /v1/users/{id}/quota", s.requireAdmin(s.handleGetQuota))
+	mux.HandleFunc("PATCH /v1/users/{id}/quota", s.requireAdmin(s.handleSetQuota))
 	// Worker routes require a worker Bearer secret.
 	mux.HandleFunc("POST /v1/workers/{id}/heartbeat", s.requireWorker(s.handleHeartbeat))
 	mux.HandleFunc("GET /v1/workers/{id}/connect", s.requireWorker(s.handleConnect))
@@ -616,6 +629,86 @@ func itoa(n int64) string {
 	return string(b)
 }
 
+type getQuotaResponse struct {
+	UserID             int64 `json:"user_id"`
+	DailyTokenLimit    int   `json:"daily_token_limit"`
+	MaxConcurrentTasks int   `json:"max_concurrent_tasks"`
+	DailyTokensUsed    int   `json:"daily_tokens_used"`
+	ResetDate          string `json:"reset_date"`
+}
+
+type setQuotaRequest struct {
+	DailyTokenLimit    int `json:"daily_token_limit"`
+	MaxConcurrentTasks int `json:"max_concurrent_tasks"`
+}
+
+// handleGetQuota returns a user's quota. Admin only.
+func (s *Server) handleGetQuota(w http.ResponseWriter, r *http.Request) {
+	if s.quota == nil {
+		http.Error(w, "quotas not configured", http.StatusInternalServerError)
+		return
+	}
+	idStr := r.PathValue("id")
+	var id int64
+	if _, err := fmt.Sscanf(idStr, "%d", &id); err != nil || id <= 0 {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+	q, err := s.quota.GetQuota(r.Context(), id)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	resp := getQuotaResponse{
+		UserID:             q.UserID,
+		DailyTokenLimit:    q.DailyTokenLimit,
+		MaxConcurrentTasks: q.MaxConcurrentTasks,
+		DailyTokensUsed:    q.DailyTokensUsed,
+		ResetDate:          q.ResetDate.Format("2006-01-02"),
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		s.log.Error("encode get quota response failed", "err", err)
+	}
+}
+
+// handleSetQuota updates a user's quota limits. Admin only.
+func (s *Server) handleSetQuota(w http.ResponseWriter, r *http.Request) {
+	if s.quota == nil {
+		http.Error(w, "quotas not configured", http.StatusInternalServerError)
+		return
+	}
+	idStr := r.PathValue("id")
+	var id int64
+	if _, err := fmt.Sscanf(idStr, "%d", &id); err != nil || id <= 0 {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+
+	var req setQuotaRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.quota.SetQuota(r.Context(), id, req.DailyTokenLimit, req.MaxConcurrentTasks); err != nil {
+		s.log.Error("set quota failed", "user", id, "err", err)
+		http.Error(w, "could not set quota", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"user_id":             id,
+		"daily_token_limit":   req.DailyTokenLimit,
+		"max_concurrent_tasks": req.MaxConcurrentTasks,
+	}); err != nil {
+		s.log.Error("encode set quota response failed", "err", err)
+	}
+}
+
 // handleHeartbeat decodes and validates a heartbeat, records it in the registry,
 // and returns 200 with api.HeartbeatResponse. Authentication is handled by
 // requireWorker. Body is limited to 1 MB. Never trusts hb.SentAt for LastSeen.
@@ -725,8 +818,27 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if err := s.reg.SetModelState(id, *env.ModelState); err != nil {
 				s.log.Warn("store model state failed", "worker", id, "err", err)
 			}
-		case api.MessageTaskStarted, api.MessageToken, api.MessageTaskDone, api.MessageTaskError:
+		case api.MessageTaskStarted, api.MessageToken, api.MessageTaskError:
 			if taskID, ok := s.streams.TaskIDForWorker(id); ok {
+				if ev, ok := EnvelopeFor(taskID, env); ok {
+					s.streams.Deliver(taskID, ev)
+				}
+			}
+		case api.MessageTaskDone:
+			if env.TaskDone != nil && s.quota != nil {
+				if taskID, ok := s.streams.TaskIDForWorker(id); ok {
+					task, err := s.tasks.GetTask(r.Context(), taskID)
+					if err == nil && task.UserID != nil {
+						_, err := s.quota.RecordTokens(r.Context(), *task.UserID, env.TaskDone.PromptTokens, env.TaskDone.CompletionTokens)
+						if err != nil {
+							s.log.Warn("record tokens failed", "task", taskID, "err", err)
+						}
+					}
+					if ev, ok := EnvelopeFor(taskID, env); ok {
+						s.streams.Deliver(taskID, ev)
+					}
+				}
+			} else if taskID, ok := s.streams.TaskIDForWorker(id); ok {
 				if ev, ok := EnvelopeFor(taskID, env); ok {
 					s.streams.Deliver(taskID, ev)
 				}

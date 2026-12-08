@@ -96,6 +96,35 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Quota checks before creating the task.
+	if s.quota != nil {
+		user := s.currentUser(r)
+		if user != nil {
+			// Per-user daily token limit (estimate using requested max_tokens).
+			q, err := s.quota.GetQuota(r.Context(), user.ID)
+			if err != nil {
+				s.log.Error("get quota failed", "user", user.ID, "err", err)
+				writeChatError(w, http.StatusInternalServerError, "quota check failed")
+				return
+			}
+			if q.DailyTokenLimit > 0 && q.DailyTokensUsed+req.MaxTokens > q.DailyTokenLimit {
+				writeChatError(w, http.StatusTooManyRequests, "daily token limit exceeded")
+				return
+			}
+			// Per-user max concurrent tasks.
+			concurrent, err := s.quota.CountConcurrentTasks(r.Context(), user.ID)
+			if err != nil {
+				s.log.Error("count concurrent tasks failed", "user", user.ID, "err", err)
+				writeChatError(w, http.StatusInternalServerError, "quota check failed")
+				return
+			}
+			if q.MaxConcurrentTasks > 0 && concurrent >= q.MaxConcurrentTasks {
+				writeChatError(w, http.StatusTooManyRequests, "max concurrent tasks exceeded")
+				return
+			}
+		}
+	}
+
 	taskID := newTaskID()
 	task := store.Task{
 		ID:        taskID,
