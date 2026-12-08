@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -223,8 +222,9 @@ func (s *Supervisor) run(ctx context.Context, done chan struct{}, spec modelSpec
 			"-t", strconv.Itoa(spec.threads),
 		)
 		// Own process group so one signal reaches llama-server and any helpers
-		// it starts. Kill(-pid) then targets the whole group.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		// it starts. On Unix this is Setpgid; Windows uses a no-op and kills
+		// the single process instead.
+		configureProcessGroup(cmd)
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
 
@@ -354,12 +354,12 @@ func (s *Supervisor) terminateGroup(cmd *exec.Cmd, waitCh <-chan error) {
 		return
 	}
 	grace := s.grace()
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+	interruptProcessGroup(cmd)
 	select {
 	case <-waitCh:
 		return
 	case <-time.After(grace):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcessGroup(cmd)
 		<-waitCh
 	}
 }

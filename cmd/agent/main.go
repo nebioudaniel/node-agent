@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,6 +20,9 @@ import (
 	"node-agent/internal/server"
 	"node-agent/internal/specs"
 )
+
+// version is replaced at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 func main() {
 	if code := run(); code != 0 {
@@ -48,8 +52,14 @@ func run() int {
 		defaultDataDir = filepath.Join(dir, "team-compute-agent")
 	}
 	dataDir := flag.String("data-dir", defaultDataDir, "directory for identity.json")
+	showVersion := flag.Bool("version", false, "print version and exit")
 
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return 0
+	}
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
@@ -121,6 +131,7 @@ func run() int {
 
 		client := agent.NewClient(*coordinator, *dataDir, slog.Default())
 		client.SetSampler(sampler)
+		client.SetVersion(version)
 		client.SetLoadedModels(supervisor.LoadedModels)
 		wg.Add(1)
 		go func() {

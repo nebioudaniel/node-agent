@@ -6,6 +6,8 @@ bin/
 /docs/*
 !/docs/offline/
 !/docs/with-tasks-explained/
+!/docs/INSTALL.md
+!/docs/CONTRIBUTOR.md
 .DS_Store
 
 # model files and model storage
@@ -14,3 +16,6 @@ models/
 
 # local stack secrets (never commit real values)
 /deploy/.env
+
+# cross-compiled agent release output
+/dist/
