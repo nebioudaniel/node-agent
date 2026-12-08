@@ -37,6 +37,7 @@ This directory contains educational explanations for each implementation task in
 | `task-029` | Leak audit and SSE parser tests | Phase 4 follow-up | [task-029-no-leaks-sse-tests.md](./task-029-no-leaks-sse-tests.md) |
 | `task-030` | Full acceptance test, Phases 0–4 | Acceptance | [task-030-acceptance-test.md](./task-030-acceptance-test.md) |
 | `task-031` | Full acceptance test, Phases 0–4 (re-run; honest PASS/FAIL/NOT RUN) | Acceptance | [task-031-acceptance-test.md](./task-031-acceptance-test.md) |
+| `task-032` | Phase 5A: deploy and install (images, Compose+Caddy, agent cross-builds, service files, docs, smoke.sh) | Phase 5A | [task-032-agent-install.md](./task-032-agent-install.md) |
 
 ## Conventions
 
